@@ -25,7 +25,7 @@ SHELL := /bin/bash
 GOLANGCI_LINT_VERSION := v2.14.0
 
 # 包范围：见文件头「不用 ./...」
-GO_PKGS := ./app/...
+GO_PKGS := ./app/... ./pkg/...
 
 # 本地依赖组件
 COMPOSE_FILE := deploy/compose/docker-compose.yml
@@ -85,7 +85,7 @@ check: ## 跑与 CI 同参的整套检查（build → vet → lint → test -rac
 .PHONY: fmt
 fmt: ## 格式化代码（gofmt + goimports，内部 import 分组前缀固定）
 	go fmt $(GO_PKGS)
-	go run golang.org/x/tools/cmd/goimports@latest -local github.com/phantom5099/spreader -w app/
+	go run golang.org/x/tools/cmd/goimports@latest -local github.com/phantom5099/spreader -w app/ pkg/
 
 .PHONY: lint-fix
 lint-fix: ## 跑 golangci-lint 并自动修复可修的部分

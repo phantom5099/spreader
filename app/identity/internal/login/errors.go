@@ -85,7 +85,11 @@ func EThirdPartyAuthFailed(msg string) *Error {
 }
 
 func ECaptchaLocked() *Error {
-	return newErr(403, ReasonCaptchaFailed, "人机验证已锁定，请稍后再试", false)
+	return newErr(403, ReasonCaptchaLocked, "人机验证已锁定，请稍后再试", false)
+}
+
+func ERequestBodyTooLarge() *Error {
+	return newErr(413, ReasonRequestBodyTooLarge, "请求体过大", false)
 }
 
 func ETooManyAttempts() *Error {

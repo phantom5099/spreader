@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/spreader/app/identity/internal/otp"
+	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
 // httpClient 短信调用超时上限。必须显著小于 SendOtp 的路由预算（login.budgetExternal 8s）：
@@ -47,6 +48,11 @@ func NewCloudSMS(provider, secretID, secretKey, sdkAppID, signName, templateID s
 
 // Send 实现 otp.Sender。to 为 E.164 手机号（+86...）。
 func (s *CloudSMS) Send(ctx context.Context, to, code string) error {
+	started := time.Now()
+	finish := func(err error) error {
+		metrics.Dependency("sms", "send", err, started)
+		return err
+	}
 	body, _ := json.Marshal(map[string]any{
 		"PhoneNumberSet":   []string{to},
 		"SmsSdkAppId":      s.sdkAppID,
@@ -57,11 +63,11 @@ func (s *CloudSMS) Send(ctx context.Context, to, code string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"https://"+s.host+"/", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return finish(err)
 	}
 	authorization, err := s.sign("POST", "/", "", body, time.Now())
 	if err != nil {
-		return err
+		return finish(err)
 	}
 	req.Header.Set("Authorization", authorization)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -72,7 +78,7 @@ func (s *CloudSMS) Send(ctx context.Context, to, code string) error {
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return finish(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -92,19 +98,19 @@ func (s *CloudSMS) Send(ctx context.Context, to, code string) error {
 		} `json:"Response"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return fmt.Errorf("sms response: %w (%s)", err, truncate(string(raw), 200))
+		return finish(fmt.Errorf("sms response: %w (%s)", err, truncate(string(raw), 200)))
 	}
 	if out.Response.Error != nil {
-		return fmt.Errorf("sms api error %s: %s", out.Response.Error.Code, out.Response.Error.Message)
+		return finish(fmt.Errorf("sms api error %s: %s", out.Response.Error.Code, out.Response.Error.Message))
 	}
 	if len(out.Response.SendStatusSet) == 0 || out.Response.SendStatusSet[0].Code != "Ok" {
 		msg := ""
 		if len(out.Response.SendStatusSet) > 0 {
 			msg = out.Response.SendStatusSet[0].Message
 		}
-		return fmt.Errorf("sms send failed: %s", msg)
+		return finish(fmt.Errorf("sms send failed: %s", msg))
 	}
-	return nil
+	return finish(nil)
 }
 
 // sign TC3-HMAC-SHA256 请求签名（腾讯云 v3 公共签名流程）。

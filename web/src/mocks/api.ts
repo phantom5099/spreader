@@ -44,6 +44,60 @@ import {
 } from './users';
 import type { CommentView } from '@/components/comment/CommentItem';
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly requestId: string | null;
+
+  constructor(
+    message: string,
+    details: { status: number; code?: string; retryable?: boolean; requestId?: string | null },
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = details.status;
+    this.code = details.code ?? 'INTERNAL';
+    this.retryable = details.retryable ?? false;
+    this.requestId = details.requestId ?? null;
+  }
+}
+
+let apiBaseUrl = '/v1';
+let accessTokenProvider: (() => string | null) | null = null;
+
+export function configureApi(options: {
+  baseUrl?: string;
+  getAccessToken?: () => string | null;
+}): void {
+  if (options.baseUrl) apiBaseUrl = options.baseUrl.replace(/\/$/, '');
+  accessTokenProvider = options.getAccessToken ?? null;
+}
+
+export async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  headers.set('Accept', 'application/json, application/problem+json');
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const token = accessTokenProvider?.();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const response = await fetch(`${apiBaseUrl}/${path.replace(/^\//, '')}`, { ...init, headers });
+  const requestId = response.headers.get('X-Request-ID');
+  const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!response.ok) {
+    throw new ApiError(
+      typeof body?.detail === 'string' ? body.detail : `request failed with status ${response.status}`,
+      {
+        status: response.status,
+        code: typeof body?.code === 'string' ? body.code : undefined,
+        retryable: typeof body?.retryable === 'boolean' ? body.retryable : undefined,
+        requestId,
+      },
+    );
+  }
+  return body as T;
+}
+
 /** 游标内部就承载 (published_at, content_id) 复合键，模拟服务端不透明 token */
 function encodeCursor(item: { published_at: string; content_id: string }): string {
   return btoa(`${item.published_at}|${item.content_id}`)

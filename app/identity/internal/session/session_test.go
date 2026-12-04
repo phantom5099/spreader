@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/phantom5099/spreader/app/identity/internal/login"
 )
 
@@ -56,6 +58,7 @@ func (f *fakeStore) RevokeFamily(_ context.Context, familyID string) ([]string, 
 
 type fakeRev struct {
 	used map[string]string
+	err  error
 }
 
 func newFakeRev() *fakeRev { return &fakeRev{used: map[string]string{}} }
@@ -67,6 +70,9 @@ func (f *fakeRev) TokenVersion(context.Context, string) (int64, bool, error) {
 }
 func (f *fakeRev) SetTokenVersion(context.Context, string, int64, int64) {}
 func (f *fakeRev) SaveUsedRT(_ context.Context, hash, family string, _ int64) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.used[hash] = family
 	return nil
 }
@@ -160,5 +166,49 @@ func TestUnknownRefreshToken(t *testing.T) {
 	var de *login.Error
 	if errors.As(err, &de) && de.Reason == "IAM_REFRESH_TOKEN_REUSED" {
 		t.Fatal("unknown token must not be treated as replay (no family to revoke)")
+	}
+}
+
+func TestRefreshKeepsCurrentTokenWhenReplayIndexWriteFails(t *testing.T) {
+	iss, _, rev, _ := newTestIssuer()
+	rev.err = errors.New("redis unavailable")
+	_, rt1, _, err := iss.Issue(context.Background(), "u-1", 0, "", "")
+	if err != nil {
+		t.Fatalf("issue: %v", err)
+	}
+	_, rt2, _, _, err := iss.Refresh(context.Background(), rt1, "")
+	if err == nil || rt2 != "" {
+		t.Fatalf("refresh = (%q, %v), want failure without rotation", rt2, err)
+	}
+	rev.err = nil
+	if _, next, _, _, err := iss.Refresh(context.Background(), rt1, ""); err != nil || next == "" {
+		t.Fatalf("current token must remain usable after index write failure, got token=%q err=%v", next, err)
+	}
+}
+
+func TestAuthorizeRejectsUnexpectedAlgorithmAndMissingClaims(t *testing.T) {
+	iss, _, _, _ := newTestIssuer()
+	claims := jwt.MapClaims{
+		"sub": "u-1",
+		"sid": "family-1",
+		"jti": "jti-1",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+	for _, method := range []*jwt.SigningMethodHMAC{jwt.SigningMethodHS512} {
+		tok, err := jwt.NewWithClaims(method, claims).SignedString([]byte("unit-test-secret"))
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		if _, err := iss.VerifyAndAuthorize(context.Background(), tok); err == nil {
+			t.Fatalf("algorithm %s must be rejected", method.Alg())
+		}
+	}
+	delete(claims, "exp")
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte("unit-test-secret"))
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if _, err := iss.VerifyAndAuthorize(context.Background(), tok); err == nil {
+		t.Fatal("missing exp must be rejected")
 	}
 }

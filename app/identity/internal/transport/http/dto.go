@@ -1,4 +1,6 @@
-package login
+package http
+
+import "strings"
 
 // 传输层形状：HTTP 请求/响应体。只做 JSON 编解码与字段映射，不含业务规则。
 // 领域类型（User / LoginInput / Challenge …）不 tag 成 JSON，二者在 handler 中转换。
@@ -13,29 +15,6 @@ const (
 	LoginTypeEmailOTP    LoginType = "LOGIN_TYPE_EMAIL_OTP"
 	LoginTypePassword    LoginType = "LOGIN_TYPE_PASSWORD"
 	LoginTypeThirdParty  LoginType = "LOGIN_TYPE_THIRD_PARTY"
-)
-
-// ErrorReason 业务错误码（problem+json 的 code 成员）。
-type ErrorReason string
-
-// 业务错误码取值：对外契约的一部分，改名等于破坏兼容。
-const (
-	ReasonUnsupportedLoginType  ErrorReason = "IAM_UNSUPPORTED_LOGIN_TYPE"
-	ReasonOtpSendTooFrequent    ErrorReason = "IAM_OTP_SEND_TOO_FREQUENT"
-	ReasonOtpDailyLimitExceeded ErrorReason = "IAM_OTP_DAILY_LIMIT_EXCEEDED"
-	ReasonOtpInvalid            ErrorReason = "IAM_OTP_INVALID"
-	ReasonInvalidCredentials    ErrorReason = "IAM_INVALID_CREDENTIALS"
-	ReasonAccountLocked         ErrorReason = "IAM_ACCOUNT_LOCKED"
-	ReasonAccountBanned         ErrorReason = "IAM_ACCOUNT_BANNED"
-	ReasonOauthStateInvalid     ErrorReason = "IAM_OAUTH_STATE_INVALID"
-	ReasonRefreshTokenReused    ErrorReason = "IAM_REFRESH_TOKEN_REUSED"
-	ReasonTokenExpired          ErrorReason = "IAM_TOKEN_EXPIRED"
-	ReasonCaptchaRequired       ErrorReason = "IAM_CAPTCHA_REQUIRED"
-	ReasonCaptchaFailed         ErrorReason = "IAM_CAPTCHA_FAILED"
-	ReasonChannelUnavailable    ErrorReason = "IAM_CHANNEL_UNAVAILABLE"
-	ReasonThirdPartyAuthFailed  ErrorReason = "IAM_THIRDPARTY_AUTH_FAILED"
-	ReasonBadRequest            ErrorReason = "IAM_BAD_REQUEST"
-	ReasonTooManyAttempts       ErrorReason = "IAM_TOO_MANY_ATTEMPTS"
 )
 
 // SendOtpRequestDTO 发送验证码。destination 为手机号原始输入或邮箱，随 nation 归一。
@@ -175,6 +154,106 @@ type ThirdPartyCallbackResponseDTO struct {
 
 // EmptyDTO 无请求体/无返回体的端点占位，保持响应为 `{}` 而非 `null`。
 type EmptyDTO struct{}
+
+func (r SendOtpRequestDTO) validate() error {
+	if strings.TrimSpace(r.Destination) == "" {
+		return EBadRequest("destination is required")
+	}
+	switch r.Channel {
+	case "phone":
+		if strings.TrimSpace(r.Nation) == "" {
+			return EBadRequest("nation is required for phone")
+		}
+	case "email":
+		if r.Nation != "" {
+			return EBadRequest("nation is only valid for phone")
+		}
+	default:
+		return EBadRequest("channel must be phone or email")
+	}
+	return nil
+}
+
+func (r LoginRequestDTO) validate() error {
+	if r.Type != LoginTypePhoneOTP && r.Type != LoginTypeEmailOTP &&
+		r.Type != LoginTypePassword && r.Type != LoginTypeThirdParty {
+		return EUnsupportedLoginType("unsupported login type")
+	}
+
+	credentials := 0
+	if r.PhoneOtp != nil {
+		credentials++
+	}
+	if r.EmailOtp != nil {
+		credentials++
+	}
+	if r.Password != nil {
+		credentials++
+	}
+	if r.ThirdParty != nil {
+		credentials++
+	}
+	if credentials != 1 {
+		return EBadRequest("exactly one credential is required")
+	}
+
+	switch r.Type {
+	case LoginTypePhoneOTP:
+		if r.PhoneOtp == nil {
+			return EBadRequest("phone_otp credential does not match type")
+		}
+		if strings.TrimSpace(r.PhoneOtp.Nation) == "" || strings.TrimSpace(r.PhoneOtp.Phone) == "" || strings.TrimSpace(r.PhoneOtp.Code) == "" {
+			return EBadRequest("phone_otp nation, phone and code are required")
+		}
+	case LoginTypeEmailOTP:
+		if r.EmailOtp == nil {
+			return EBadRequest("email_otp credential does not match type")
+		}
+		if strings.TrimSpace(r.EmailOtp.Email) == "" || strings.TrimSpace(r.EmailOtp.Code) == "" {
+			return EBadRequest("email_otp email and code are required")
+		}
+	case LoginTypePassword:
+		if r.Password == nil {
+			return EBadRequest("password credential does not match type")
+		}
+		if strings.TrimSpace(r.Password.Identifier) == "" || r.Password.Password == "" {
+			return EBadRequest("password identifier and password are required")
+		}
+	case LoginTypeThirdParty:
+		if r.ThirdParty == nil {
+			return EBadRequest("third_party credential does not match type")
+		}
+		if strings.TrimSpace(r.ThirdParty.Provider) == "" || strings.TrimSpace(r.ThirdParty.Code) == "" || !validPlatform(r.ThirdParty.Platform) {
+			return EBadRequest("third_party provider, code and platform are required")
+		}
+	}
+	return nil
+}
+
+func validPlatform(platform string) bool {
+	switch platform {
+	case "app", "mini_program", "web":
+		return true
+	default:
+		return false
+	}
+}
+
+func (r IssueCaptchaRequestDTO) validate() error {
+	switch ChallengeScene(r.Scene) {
+	case SceneLogin, SceneOTPSend:
+		return nil
+	default:
+		return EBadRequest("scene must be login or otp_send")
+	}
+}
+
+func (r RefreshTokenRequestDTO) validate() error {
+	if strings.TrimSpace(r.RefreshToken) == "" {
+		return EBadRequest("refresh_token is required")
+	}
+	return nil
+}
 
 // loginTypeName 传输枚举 → 领域策略键；未识别返回空串（由 Service 判为 UNSUPPORTED）。
 func loginTypeName(t LoginType) string {

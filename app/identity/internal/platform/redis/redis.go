@@ -15,6 +15,7 @@ import (
 	"github.com/phantom5099/spreader/app/identity/internal/login"
 	"github.com/phantom5099/spreader/app/identity/internal/otp"
 	"github.com/phantom5099/spreader/app/identity/internal/session"
+	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
 // ErrNotFound 统一哨兵。
@@ -102,7 +103,12 @@ func New(ctx context.Context, o *Options) (*Client, error) {
 }
 
 // Ping 健康检查。
-func (c *Client) Ping(ctx context.Context) error { return c.rdb.Ping(ctx).Err() }
+func (c *Client) Ping(ctx context.Context) error {
+	started := time.Now()
+	err := c.rdb.Ping(ctx).Err()
+	metrics.Dependency("redis", "ping", err, started)
+	return err
+}
 
 // Close 释放连接。
 func (c *Client) Close() error { return c.rdb.Close() }
@@ -121,35 +127,48 @@ var (
 // —— 通用原语 ——
 
 func (c *Client) setEX(ctx context.Context, key, val string, ttlSeconds int64) error {
-	return c.rdb.Set(ctx, key, val, time.Duration(ttlSeconds)*time.Second).Err()
+	started := time.Now()
+	err := c.rdb.Set(ctx, key, val, time.Duration(ttlSeconds)*time.Second).Err()
+	metrics.Dependency("redis", "set", err, started)
+	return err
 }
 
 func (c *Client) getDel(ctx context.Context, key string) (string, error) {
+	started := time.Now()
 	v, err := c.rdb.GetDel(ctx, key).Result()
 	if errors.Is(err, redis.Nil) {
+		metrics.Dependency("redis", "getdel", ErrNotFound, started)
 		return "", ErrNotFound
 	}
+	metrics.Dependency("redis", "getdel", err, started)
 	return v, err
 }
 
 func (c *Client) incrOnce(ctx context.Context, key string, ttlSeconds int64) (int64, error) {
+	started := time.Now()
 	n, err := c.rdb.Incr(ctx, key).Result()
 	if err != nil {
+		metrics.Dependency("redis", "incr", err, started)
 		return 0, err
 	}
 	if n == 1 { // 键首次创建时设置 TTL（expire-once）
 		if err := c.rdb.Expire(ctx, key, time.Duration(ttlSeconds)*time.Second).Err(); err != nil {
+			metrics.Dependency("redis", "incr", err, started)
 			return n, err
 		}
 	}
+	metrics.Dependency("redis", "incr", nil, started)
 	return n, nil
 }
 
 func (c *Client) get(ctx context.Context, key string) (string, error) {
+	started := time.Now()
 	v, err := c.rdb.Get(ctx, key).Result()
 	if errors.Is(err, redis.Nil) {
+		metrics.Dependency("redis", "get", ErrNotFound, started)
 		return "", ErrNotFound
 	}
+	metrics.Dependency("redis", "get", err, started)
 	return v, err
 }
 

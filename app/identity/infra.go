@@ -34,11 +34,15 @@ func OpenInfra(ctx context.Context, cfg *config.Config) (*Infra, error) {
 	if err != nil {
 		return nil, fmt.Errorf("postgres: %w", err)
 	}
+	redisPassword := cfg.Redis.Password
+	if cfg.Redis.PasswordEnv != "" {
+		redisPassword = config.Env(cfg.Redis.PasswordEnv)
+	}
 	cache, err := redis.New(ctx, &redis.Options{
 		Mode:       cfg.Redis.Mode,
 		Addrs:      cfg.Redis.Addrs,
 		MasterName: cfg.Redis.MasterName,
-		Password:   cfg.Redis.Password,
+		Password:   redisPassword,
 		DB:         cfg.Redis.DB,
 	})
 	if err != nil {
@@ -59,6 +63,17 @@ func (i *Infra) Close() {
 
 // PGPoolStats 供指标采样。
 func (i *Infra) PGPoolStats() (total, idle, acquired, limit int) { return i.db.PGPoolStats() }
+
+// Ready checks the dependencies needed to serve authenticated requests.
+func (i *Infra) Ready(ctx context.Context) error {
+	if err := i.db.Ping(ctx); err != nil {
+		return fmt.Errorf("postgres readiness: %w", err)
+	}
+	if err := i.cache.Ping(ctx); err != nil {
+		return fmt.Errorf("redis readiness: %w", err)
+	}
+	return nil
+}
 
 // CleanupStats 转发清理计数（postgres 是 internal，入口层引用不到）。
 type CleanupStats = postgres.CleanupStats

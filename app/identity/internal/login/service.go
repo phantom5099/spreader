@@ -193,7 +193,10 @@ func (s *Service) ThirdPartyAuthorize(ctx context.Context, provider, platform st
 	if !ok {
 		return "", EUnsupportedLoginType("unknown provider: " + provider)
 	}
-	state := randomToken(16) // 32 hex chars ≥ 128bit
+	state, err := randomToken(16) // 32 hex chars ≥ 128bit
+	if err != nil {
+		return "", err
+	}
 	if err := s.tpStore.SaveState(ctx, state, platform, s.cfg.StateTTLSeconds); err != nil {
 		return "", err
 	}
@@ -313,8 +316,10 @@ func reasonOf(err error) string {
 	return "internal"
 }
 
-func randomToken(n int) string {
+func randomToken(n int) (string, error) {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }

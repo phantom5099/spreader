@@ -1,159 +1,164 @@
 # AGENTS.md — app/（Go 后端）工作约定
 
-> 本目录是后端主体，全部代码跑在**同一个进程**（`app/cmd/server`）里。
-> 改动本目录下的文件时，**本文件的规则优先于根 `AGENTS.md`**。
-> HTTP 面就是契约：路由注册在 `app/<module>/<module>.go`。
+> 本目录采用**路线 A 二维分层矩阵**（横向职责分层 × 垂直业务分域）。
+> 开发期全部代码在单进程 `app/cmd/server` 中装配运行；高流量期按第一级横层直接拆分为
+> `app/cmd/{api,admin,realtime,worker}` 独立扩容进程，业务域**永远**不按进程拆分。
+> 改动本目录下的文件时，**本文件优先于根 `AGENTS.md`**；领域目录若有专属 `AGENTS.md`，以更近者为准。
 
-## 进程级结构
+## 二维目录结构（横层 × 纵域）
 
 ```
 app/
-├── cmd/server/main.go     # 进程入口：配置、基础设施、模块装配、生命周期（只做装配）
-├── configs/               # 本进程的运行配置（不含密钥）
-├── platform/              # 进程级设施，不认识任何领域类型
-│   ├── config/            # 配置加载与 base 叠加
-│   ├── metrics/           # 按路由的 RED 指标、/metrics 与 pprof 管理端口
-│   └── httpx/             # panic 恢复过滤器、problem+json 编码器
-└── <module>/              # 一个业务模块一个目录
-    ├── <module>.go        # 唯一公开面：Deps / New(deps) / Register(routes)
-    ├── infra.go           # 可选：模块自持的连接与生命周期
-    └── internal/          # 从 cmd/ 不可达——编译器强制
-        ├── <domain>/      # 一个业务资源一个包
-        └── platform/      # 适配器：DB、缓存、外部调用
+├── arch_test.go               # 静态架构门禁：单向层间依赖、协议隔离与包命名检查
+├── cmd/
+│   └── server/main.go         # 默认单进程装配入口（配置、基础设施、依赖注入、生命周期；高流量期增配 api/admin/realtime/worker）
+├── configs/                   # 进程运行配置（base 叠加，不含密钥）
+├── edge/                      # 横层 1：接入与跨域编排层（唯一持有 HTTP/WS 路由与传输 DTO）
+│   ├── client/                # C 端 /v1/* 路由、DTO 校验、多端裁剪与跨域并发水合
+│   ├── admin/                 # 管理端 /v1/admin/* 路由（可挂独立内网端口）与跨域检索处置编排
+│   └── realtime/              # WebSocket 长连接网关、心跳扫描与分片下行广播
+├── job/                       # 横层 2：异步任务与批处理层（outbox / fanout / moderation / searchsync / lifecycle）
+├── domain/                    # 横层 3：纯垂直原子领域层（零 HTTP 路由依赖，同层严禁互调）
+│   └── <domain>/
+│       ├── <domain>.go        # 唯一公开面：Deps / New / 领域用例 / 纯 Go 领域类型与哨兵错误
+│       ├── infra.go           # 可选：该域自持的连接池与生命周期
+│       └── internal/          # 从域外不可达——编译器强制
+│           ├── <subpkg>/      # 领域模型、业务用例与仓储接口（model.go / service.go / repository.go）
+│           └── platform/      # 适配器实现：postgres / redis / 外部通道客户端
+└── platform/                  # 横层 4：进程级技术底座，不认识任何领域类型
+    ├── config/                # 配置加载、base 叠加与环境校验
+    ├── metrics/               # 按路由 RED 指标、/metrics 与 pprof 管理端口
+    └── httpx/                 # 请求限幅、panic 恢复、RequestID、problem+json 编码器
 ```
 
-**模块内部不要再建 `cmd/` 或 `configs/`**：入口只有 `app/cmd/server` 一个，配置只有
-`app/configs/` 一处。模块需要暴露给入口的东西，由 `<module>.go` 转发（`internal/` 出不来）。
+- **目录跟着代码走，绝不预置空目录**：只有当某个接入特性、异步任务或领域包落下第一行代码时才创建对应目录。
+- **子目录内禁止再建 `cmd/` 或 `configs/`**：进程入口只在 `app/cmd/`，配置只在 `app/configs/`。
+- **过渡期说明**：现有 `app/identity/` 正在向 `app/domain/identity/` + `app/edge/client/auth/` + `app/job/lifecycle/` 拆迁（`PR-0.2` 完成后移除顶层 `app/identity/`）。
 
-## 模块
+## 单向依赖铁律与静态门禁（`app/arch_test.go`）
 
-目前只有 `identity` 存在。其余是**规划中的域，不是目录**：等它第一行代码要写时再创建
-`app/<module>/`，绝不留空占位。
+层间调用方向严格单向向下，每次 `go test` 自动执行静态 AST/包导入门禁校验：
 
-| 目录 | 职责 |
+```
+app/cmd/* ──► { app/edge/*, app/job/* } ──► app/domain/* ──► app/platform/* ──► pkg/*
+```
+
+四条硬性红线（违反即测试红灯拒合）：
+
+1. **原子域零横向耦合**：任何 `app/domain/<x>` **禁止 import** 任何兄弟域 `app/domain/<y>`。
+2. **领域层协议无关**：任何 `app/domain/*` **禁止 import** `app/edge/*`、`app/job/*`、`app/cmd/*` 及 Kratos HTTP 传输包（`kratos/v3/transport/http`）；除 `internal/platform/` 出站客户端外，领域核心代码**禁止 import** `net/http`。
+3. **接入面物理隔离**：`app/edge/client`、`app/edge/admin`、`app/edge/realtime` 三者**禁止互相 import**，且均不得反向 import `app/job/*` 或 `app/cmd/*`；`app/job/*` 同样不得 import `app/edge/*` 或 `app/cmd/*`。
+4. **禁建无归属垃圾桶包**：`app/` 与 `pkg/` 下禁止创建 `common`、`shared`、`util`、`utils`、`models`、`orchestrator` 目录或包。
+
+## 横向各层职责与协作边界
+
+### 1. `edge/`（薄接入与跨域编排层）
+
+- **HTTP/WS 契约唯一归属地**：所有路由注册、HTTP 请求/响应 DTO、路径/查询参数解析只存在于 `edge/`。
+- **拒绝多余中间层**：`edge/{client,admin}` 只设一层薄 Handler / Assembler，**不再套一层 `edge service`**。单域接口直接完成 `HTTP DTO → domain 调用 → HTTP DTO`。
+- **跨域读聚合零 $N+1$**：信息流、个人主页、综合搜索等跨多域视图，在 `edge` Handler 内用 `errgroup.WithContext` 并发调用各 `domain` 的批量读取方法（`BatchGet*`）组装，严禁在循环内单条查库或调域。
+- **禁止跨 `domain` 数据库大事务**：跨域同步写（如发布动态）先并发调用相关域做只读前置校验（如媒资就绪、关系与黑名单），随后只调用**唯一主归属域**执行本地单域事务（同事务写业务表与 `outbox_events`）。
+
+### 2. `job/`（异步流处理与长流程 Saga）
+
+- 跨多域状态推进与后台批处理统一收口至 `job/`：`outbox`（事务发件箱 `SKIP LOCKED` 中继）、`fanout`（普通创作者收件箱写扩散与分片计数批量落库）、`moderation`（异步机审流水线）、`searchsync`（检索索引与热榜同步）、`lifecycle`（冲突账号合并迁移、注销冷静期到期清理、限时内容与处罚到期处理）。
+- 所有任务消费逻辑必须按**至少一次投递（At-Least-Once）**设计幂等保护。
+
+### 3. `domain/`（纯垂直原子领域层）
+
+规划中的 10 个原子业务域（等第一行代码落下时再创建 `app/domain/<domain>/`）：
+
+| 原子域 | 职责与状态归属 |
 | --- | --- |
-| `app/identity` | 身份与账号：登录（登录即注册）、验证码、会话令牌、绑定/合并、注销（细节见 `app/identity/AGENTS.md`） |
-| `content`（规划） | 内容：帖子创建、编辑、发布、撤下与删除，以及发布状态 |
-| `media`（规划） | 媒体：上传、分片、转码调度、元数据 |
-| `feed`（规划） | 信息流 / 推荐：分页、去重、刷新与续接 |
-| `interaction`（规划） | 互动：点赞、评论、转发、收藏、举报 |
-| `relation`（规划） | 关系：关注、粉丝、拉黑、静音、可见范围 |
-| `message`（规划） | 消息：私信会话与投递 |
-| `realtime`（规划） | 实时：长连接（WebSocket） |
-| `search`（规划） | 搜索与话题：全文检索、话题归一化 |
-| `moderation`（规划） | 审核与处置：机审/人审、处置决策与回写 |
+| `identity` | 账号、登录（登录即注册）、验证码、会话令牌、资料与 `@handle`、绑定合并状态机、注销冷静期、用户设置（过渡期位于 `app/identity`，细节见 `app/identity/AGENTS.md`） |
+| `relation` | 关注、粉丝、全局双向黑名单（Block）、用户/话题静音（Mute）、5 级可见范围规则判定 |
+| `media` | SHA-256 秒传去重、S3 分片直传任务与预签名、魔数校验、转码状态与多档位 HLS 元数据 |
+| `content` | 文字/多图/短视频/引用动态生命周期、24h 限时动态截断、敏感标记、LWW 草稿箱 |
+| `feed` | 粉丝收件箱读写、大 V 发件箱归并、推荐多路召回与时间序降级、负反馈撤销、浏览与点赞历史 |
+| `interaction` | 点赞、收藏、分片计数缓冲、两层评论树、`@` 提及记录、多场景统一举报受理 |
+| `message` | 单聊/群聊会话与成员角色、幂等消息落库、会话级单调 `seq_id`、已读水位线、限时撤回 |
+| `notification` | 站内通知存储、同类互动时间窗聚合去重、免打扰时段判定、外部推送通道抽象 |
+| `search` | 话题归一化与关注、时间衰减热榜、`postgres_fts` / `opensearch` 双驱动全文检索与联想词 |
+| `moderation` | 独立管理员凭据、机审规则扫描器、待审队列、内容与账号分级处置记录、申诉流转、防篡改哈希链审计日志 |
 
-## 领域包
-
-一个业务资源一个包（`post/`、`comment/`、`follow/`……），该资源的四类关注点都留在包内：
+域内子包按业务资源内聚，**不含 HTTP `handler.go`**：
 
 | 文件 | 职责 |
 | --- | --- |
-| `model.go` | 领域对象与不变量；不带传输层或存储层 tag |
-| `service.go` | 用例：对外暴露的业务能力 |
-| `repository.go` | **只声明**存储读写接口；实现不在这里（见下） |
-| `handler.go` | HTTP 适配：传输 DTO ↔ 领域对象，保持薄 |
+| `model.go` | 纯 Go 领域对象、值类型、状态机与业务不变量；不带传输层或 ORM tag |
+| `service.go` | 领域用例与原子业务规则 |
+| `repository.go` | **只声明**该领域所需的存储/缓存/外部通道接口；实现放在 `internal/platform/` |
+| `errors.go` | 领域哨兵错误与公开业务错误码常量（`ErrorReason`） |
 
-- 包内调用方向单一：`handler → service → repository`。
-- 一个文件够用就不要拆；等它长大了再按上表拆。
+一个文件够用就不要拆；等职责增长后再按上表拆分。
 
 ## 依赖倒置：抽象归调用者
 
-核心原则：**接口属于使用它的一方，而不是实现它的一方。** 领域包需要存储，就由领域包声明
-存储接口；`platform/` 只负责实现。
+核心原则：**接口属于使用它的一方，而不是实现它的一方。**
 
 ```
-app/cmd/server/main.go                    <- 装配点：唯一同时 import 两侧的地方
-   ├──────────► internal/<domain>/        声明 XxxRepository 接口（使用方）
-   └──────────► internal/platform/<store>/ 实现 XxxRepository
+app/domain/<dom>/<dom>.go（或 app/cmd/*）   <- 装配点：构造具体实现并注入调用方
+   ├──────────► internal/<subpkg>/          声明 XxxRepository 接口（使用方，零存储依赖）
+   └──────────► internal/platform/<store>/  实现 XxxRepository
                         │
-                        └── import ──────► internal/<domain>/（为了满足接口、返回领域类型）
+                        └── import ──────► internal/<subpkg>/（满足接口、返回领域类型）
 ```
 
-- **接口由调用者声明**：`XxxRepository` 放在领域包的 `repository.go` 里。**禁止**在
-  `platform/` 里定义接口让上层去适配，也**禁止**在实现侧「为了方便 mock」定义接口——
-  测试替身应该去 fake 调用者声明的那个接口。
-- **领域包永不 import `platform/`**：它只认识自己的接口，因此对具体存储一无所知。方向是倒置的。
-- **`platform/` import 领域包**（为了满足接口、返回领域类型）——这是整个设计里**唯一允许的反向
-  import**，它是依赖倒置的接缝。任何其它反向 import 都是分层错误：改设计，不要加 import。
-- **装配只发生在 `cmd/`**：`main.go` 构造具体实现并注入领域包（手工构造器注入）。换存储只动
-  `platform/` 与 `cmd/`，业务代码不受影响。
-- **构造函数返回具体类型**，不返回接口；需要接口的位置由赋值满足。
-- **不要提前抽接口**：先写具体实现；真的出现第二个实现、或确实需要测试替身时，才在调用者处
-  抽接口。只有一个实现时，直接用具体类型。
-- 仓储实现不得把驱动错误透传出去：在实现内部映射成领域错误，让上层永远不用对驱动分支。
+- **接口由调用者声明**：领域存储接口定义在 `internal/<subpkg>/repository.go`；跨层依赖由 `edge/` 或 `job/` 消费方声明窄接口，在 `cmd/` 注入。**禁止**在 `platform/` 或被调用侧「为了方便 mock」反向定义宽接口。
+- **核心领域子包永不 import `internal/platform/`**：`internal/platform/` import `internal/<subpkg>/` 是域内**唯一允许的反向 import**（依赖倒置接缝）。
+- **构造函数返回具体类型**，不返回接口；只有一个实现且无需测试替身时，不提前抽空洞接口。
+- **驱动错误不外泄**：`internal/platform/` 必须在内部将 `pgx`、`redis` 等驱动错误映射为领域哨兵错误，上层永远不对底层驱动分支。
 
 ## 跨包共享：没有共享层
 
-**单一归属**：每份数据或概念有且只有一个归属包，其它包不得重新定义。需要别的包里的东西时，
-只有三种拿法，**且都不会新增包**：
+每份状态或概念有且只有一个归属包。跨包协作只有三种合法姿势，**绝不新建 `shared`/`common` 包**：
 
 | 你需要什么 | 怎么拿 |
 | --- | --- |
-| 一个标识 / 值 / 枚举 | 直接用归属包的类型（如 `post.ID`） |
-| 它的一部分数据，但形状不同 | **消费方定义自己的投影类型与自己的转换**，放在消费方包里（防腐层） |
-| 它的行为 | **消费方声明一个窄接口**，由 `cmd/` 注入实现 |
+| 标识 / 值类型 / 枚举 / 业务错误码 | 直接引用归属域公开包导出的类型（如 `identity.UserID`） |
+| 另一域的部分数据投影 | **消费方在自己包内定义窄投影结构体与转换函数**（防腐层） |
+| 另一域的行为能力 | **消费方在 `edge/` 或 `job/` 内声明窄接口**，由 `cmd/` 装配注入 |
 
-- **Go 包不得命名为 `shared` / `common` / `util`**（既有的前端 `web/src/utils/` 不受此限）：
-  它们没有归属，会变成人人依赖的「依赖垃圾桶」，随项目增长成为 import cycle 的源头。
-- **出现双向依赖时只有两个选项**：（1）**重划包边界**（合并，或把归属明确划给一侧）；
-  （2）**用接口注入做成单向**。**没有「抽一个共享包」这第三个选项。**
-- 少量刻意的重复是可以接受的：同一份数据可以在多处定义投影。上游字段变化时，各处
-  **编译失败**，不会有静默漂移。如果重复多到难以维护，信号是**包边界划错了**（合并或重新划
-  归属），而不是需要一个共享包。
-- **跨模块也是同样三种拿法**，只是没有共享包这条退路：只能 import 对方的**公开包**，
-  绝不碰它的 `internal/`。`pkg/` 是可复用的**基础设施库**（配置 / 日志 / 错误 / ID），
-  不是领域共享层。
-
-## 模块隔离
-
-- `internal/` 的父目录就是模块，所以 **`app/<module>/internal/...` 只能被该模块自己的子树 import**；
-  跨模块引用不会编译。这就是模块边界——由编译器强制，不靠 code review。
-- 要调用别的模块：**消费方声明一个窄接口**（如 `feed` 声明 `PostReader`），由 `cmd/` 注入对方
-  的实现。将来把某个模块拆成独立进程时，只有装配处要改——一个基于 RPC 实现同一接口的适配器
-  替换掉本地调用即可。业务代码不受影响。
+`pkg/` 仅承载零业务语义的**纯技术基础设施库**（限流器、Singleflight、事件总线接口等，见 `pkg/AGENTS.md`），严禁塞入任何领域模型。
 
 ## 后端改动的落点
 
 | 你想做什么 | 去哪里 |
 | --- | --- |
-| 某业务能力的模型 / 用例 / **仓储接口** | `app/<module>/internal/<domain>/` |
-| 对外端点实现（DTO ↔ 领域对象） | `app/<module>/internal/<domain>/handler.go` |
-| 存储 / 缓存 / 外部调用的**具体实现**与设施装配 | `app/<module>/internal/platform/<子包>/` |
-| 把实现注入领域包（依赖装配） | `app/cmd/server/main.go` |
-| 配置字段或配置文件 | `app/platform/config/`、`app/configs/` |
-| 进程启动逻辑 | `app/cmd/server/main.go` |
-| 增改对外端点 | `app/<module>/<module>.go` 的路由 + `handler.go` 的方法 |
+| C 端路由、HTTP DTO、单域适配或跨域并发水合 | `app/edge/client/<feature>/` |
+| 管理后台 `/v1/admin/*` 路由与跨域处置编排 | `app/edge/admin/<feature>/` |
+| WebSocket 握手鉴权、心跳与下行路由 | `app/edge/realtime/` |
+| Outbox 中继、异步事件消费、定时批处理任务 | `app/job/<worker>/` |
+| 原子业务模型、状态机、用例与**仓储接口** | `app/domain/<domain>/internal/<subpkg>/`（经 `<domain>.go` 导出） |
+| 数据库 SQL、迁移、缓存脚本、外部通道具体实现 | `app/domain/<domain>/internal/platform/<store>/` |
+| 跨层依赖装配与进程生命周期 | `app/cmd/server/main.go`（及 `app/cmd/*`） |
+| 配置结构体、校验规则与环境 YAML | `app/platform/config/`、`app/configs/` |
+| 静态架构依赖守卫 | `app/arch_test.go` |
 
 ## Go 代码约定
 
-- 用 `make fmt` 格式化（`gofmt` + `goimports`）；内部 import 分组前缀是 `github.com/phantom5099/spreader`。
-- 必须通过 `golangci-lint`（配置在根 `.golangci.yml`，含 `errcheck` / `errorlint` /
-  `govet(enable-all)` / `revive` / `staticcheck` / `gocritic` 等）。
-- 错误处理：`errcheck` 开了类型断言与空白赋值检查；用 `%w` 包装，用 `errors.Is/As` 判定。
-- 错误名以 `Err` 前缀开头（`errname`）。
-- 循环变量、`context` 传递、资源关闭（`bodyclose`）按 lint 要求来。
-- 包注释与导出标识符注释按 `revive` 要求写，每条最多 3 行（根文件 §4.1）。
+- 用 `make fmt` 格式化（`gofmt` + `goimports`）；内部 import 分组前缀固定为 `github.com/phantom5099/spreader`。
+- 必须通过 `golangci-lint`（根 `.golangci.yml`，启用 `errcheck` / `errorlint` / `govet` / `revive` / `staticcheck` / `gocritic` 等）。
+- 错误处理：用 `%w` 包装，用 `errors.Is` / `errors.As` 判定；哨兵错误变量统一以 `Err` 开头（`errname`）。
+- 包注释与导出标识符注释满足 `revive`，每个注释块最多 3 行（根 `AGENTS.md` §4.1）。
 
 ## 命令
 
 ```bash
-# 仓库级（根 Makefile）
-make check         # build -> vet -> lint -> test -race，与 CI 同一串命令
+# 仓库级门禁（根 Makefile）
+make check         # build -> vet -> lint -> test -race（扫描 ./app/... ./pkg/...）
 make fmt           # gofmt + goimports
 make lint-fix      # golangci-lint --fix
 
-# 单个包（常见情况；范围是 ./app/...，绝不用 ./...）
-go test ./app/identity/internal/login/...
+# 静态架构边界测试
+go test ./app/
 
-# 构建并启动进程
+# 单个域或接入包测试（绝不用 ./...）
+go test ./app/domain/<domain>/...
+go test ./app/edge/client/...
+
+# 构建并启动单进程服务
 go build -o bin/server ./app/cmd/server
 ./bin/server -conf app/configs/server.yaml
 curl http://127.0.0.1:8000/healthz   # => {"status":"ok"}
 ```
-
-## 边界
-
-- 模块之间通过消费方声明的 Go 接口通信，绝不互相 import 对方的 `internal/`。
-- **同一份状态只有一个写入者**：某类状态只有归属模块能写，其它模块只能读或提交变更请求。
-- 本地依赖（PostgreSQL / Redis / Prometheus / Grafana）在仓库根用 `make compose-up` 启动。

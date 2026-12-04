@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"net/http"
-
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 
 	"github.com/phantom5099/spreader/app/identity/internal/dev/thirdparty_mock"
@@ -24,14 +22,14 @@ import (
 	"github.com/phantom5099/spreader/app/identity/internal/platform/redis"
 	"github.com/phantom5099/spreader/app/identity/internal/platform/sms"
 	"github.com/phantom5099/spreader/app/identity/internal/session"
+	transporthttp "github.com/phantom5099/spreader/app/identity/internal/transport/http"
 	"github.com/phantom5099/spreader/app/platform/config"
-	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
 // MaxRequestBudget 最宽的路由预算，即 handler 内部收窄的上界。
 // 进程级请求预算必须不小于它，否则路由级 deadline 永远不会先到，收窄等于白设。
 // 入口层用它在启动时校验配置（internal 不可跨出模块，故在此转发）。
-const MaxRequestBudget = login.MaxBudget
+const MaxRequestBudget = transporthttp.MaxBudget
 
 // Deps 由进程入口构造后注入：连接池与配置的生命周期归入口所有，模块不自己建。
 type Deps struct {
@@ -44,7 +42,7 @@ type Deps struct {
 // App 模块装配结果：路由注册与后台依赖都由它持有。
 type App struct {
 	log     *slog.Logger
-	handler *login.Handler
+	handler *transporthttp.Handler
 	// registerDev 开发期附加路由（mock 平台的授权页端点）的装配钩子，生产环境为 nil。
 	// 用函数而不是 *thirdparty_mock.Provider 持有：mock 是「本地假平台」，不是业务 provider。
 	// 它只在 dev 存在对外端点，不该成为模块的常驻依赖，也不该出现在装配结果的结构上。
@@ -70,6 +68,14 @@ func New(d Deps) (*App, error) {
 		RTTTL:    time.Duration(cfg.JWT.RTTTLSec) * time.Second,
 	}, log)
 
+	otpPepper, err := config.RequireEnv(cfg.OTP.PepperEnv)
+	if err != nil {
+		return nil, err
+	}
+	passwordPepper, err := config.RequireEnv(cfg.Password.PepperEnv)
+	if err != nil {
+		return nil, err
+	}
 	otpSvc := otp.NewService(redis.NewOTPStore(cache), buildChannelRouter(cfg, log), otp.Config{
 		TTLSeconds:       cfg.OTP.TTLSeconds,
 		CodeLength:       cfg.OTP.CodeLength,
@@ -78,7 +84,7 @@ func New(d Deps) (*App, error) {
 		PerIPPerHour:     cfg.OTP.PerIPPerHour,
 		PerDevicePerHour: cfg.OTP.PerDevicePerHour,
 		GlobalPerMinute:  cfg.OTP.GlobalPerMinute,
-		Pepper:           config.Env(cfg.OTP.PepperEnv),
+		Pepper:           otpPepper,
 	}, log)
 
 	providers, mockProvider := buildProviders(cfg, cache, d.Production, log)
@@ -99,7 +105,7 @@ func New(d Deps) (*App, error) {
 		Credentials:  db,
 		ThirdParties: db,
 		OTP:          otpSvc,
-		Pepper:       login.Pepper(config.Env(cfg.Password.PepperEnv)),
+		Pepper:       login.Pepper(passwordPepper),
 		PwdCfg: login.PasswordGuardConfig{
 			MaxFails:      cfg.Password.MaxFails,
 			FailWindowSec: cfg.Password.FailWindowSec,
@@ -125,12 +131,12 @@ func New(d Deps) (*App, error) {
 		Log:          log,
 		Providers:    providers,
 		Cfg: login.Config{
-			StateTTLSeconds: 600,
-			CodeTTLSeconds:  120,
+			StateTTLSeconds: cfg.Login.StateTTLSeconds,
+			CodeTTLSeconds:  cfg.Login.CodeTTLSeconds,
 			PwdCfg:          login.PasswordGuardConfig{MaxFails: cfg.Password.MaxFails},
 		},
 	})
-	app := &App{log: log, handler: login.NewHandler(svc, db, issuer, verifier)}
+	app := &App{log: log, handler: transporthttp.NewHandler(svc, db, issuer, verifier)}
 	if mockProvider != nil {
 		// 双闸（非 production 且 allow_insecure_providers）已通过：挂上假平台的授权端点。
 		app.registerDev = func(hs *khttp.Server) {
@@ -143,23 +149,10 @@ func New(d Deps) (*App, error) {
 
 // Register 把模块的 HTTP 路由挂到 server 上；路径即对外契约。
 func (a *App) Register(hs *khttp.Server) {
-	r := hs.Route("/v1")
-	a.route(r, http.MethodPost, "/auth/otp:send", a.handler.SendOtp)
-	a.route(r, http.MethodPost, "/auth/login", a.handler.Login)
-	a.route(r, http.MethodPost, "/auth/captcha:issue", a.handler.IssueCaptcha)
-	a.route(r, http.MethodPost, "/auth/token:refresh", a.handler.RefreshToken)
-	a.route(r, http.MethodDelete, "/auth/session", a.handler.Logout)
-	a.route(r, http.MethodGet, "/me", a.handler.GetMe)
-	a.route(r, http.MethodGet, "/auth/thirdparty/authorize", a.handler.ThirdPartyAuthorize)
-	a.route(r, http.MethodGet, "/auth/thirdparty/callback", a.handler.ThirdPartyCallback)
+	transporthttp.Register(hs, a.handler)
 	if a.registerDev != nil {
 		a.registerDev(hs)
 	}
-}
-
-// route 注册一条路由并挂上 RED 指标；operation 用常量，避免路径扫描撑爆 label。
-func (a *App) route(r *khttp.Router, method, path string, h khttp.HandlerFunc) {
-	r.Handle(method, path, h, metrics.Filter(method+" /v1"+path))
 }
 
 // newVerifier 按配置选人机验证实现；未知值 fail-fast，静默落 None 等于配置说开、实际关。

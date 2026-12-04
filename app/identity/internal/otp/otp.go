@@ -113,7 +113,7 @@ func (s *Service) hmacCode(code string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func genCode(n int) string {
+func genCode(n int) (string, error) {
 	if n <= 0 || n > 10 {
 		n = 6
 	}
@@ -122,12 +122,14 @@ func genCode(n int) string {
 		limit *= 10
 	}
 	b := make([]byte, 8)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
 	v := uint64(0)
 	for _, x := range b {
 		v = v<<8 | uint64(x)
 	}
-	return fmt.Sprintf("%0*d", n, v%limit)
+	return fmt.Sprintf("%0*d", n, v%limit), nil
 }
 
 func ttlUntilMidnight() int64 {
@@ -197,7 +199,10 @@ func (s *Service) Send(ctx context.Context, channel, dest string, scene login.OT
 
 	// 顺序依赖（第二道防线）：频控读失败已 fail-closed 拒绝发送；SaveCode 先于 router.Send
 	// 再兜一层——即便未来放宽频控失败策略，Redis 故障时也在短信发出前失败。
-	code := genCode(s.cfg.CodeLength)
+	code, err := genCode(s.cfg.CodeLength)
+	if err != nil {
+		return 0, err
+	}
 	if err := s.store.SaveCode(ctx, codeKey(string(scene), channel, dest), s.hmacCode(code), s.cfg.TTLSeconds); err != nil {
 		return 0, err
 	}

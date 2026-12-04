@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/spreader/app/identity/internal/otp"
+	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
 // smtpTimeout 覆盖拨号与会话：smtp 命令本身不接收 ctx，只能靠连接 deadline 兜底。
@@ -47,7 +48,10 @@ func NewSMTP(cfg SMTPConfig) *SMTP { return &SMTP{cfg: cfg} }
 
 // Send 实现 otp.Sender。
 func (s *SMTP) Send(ctx context.Context, to, code string) error {
-	if err := sendSMTP(ctx, s.cfg, to, "您的验证码", codeBody(code)); err != nil {
+	started := time.Now()
+	err := sendSMTP(ctx, s.cfg, to, "您的验证码", codeBody(code))
+	metrics.Dependency("smtp", "send", err, started)
+	if err != nil {
 		return fmt.Errorf("smtp send: %w", err)
 	}
 	return nil
@@ -67,9 +71,12 @@ func NewMail139(cfg SMTPConfig, domain string) *Mail139 {
 
 // Send 实现 otp.Sender。to 为 E.164 手机号。
 func (m *Mail139) Send(ctx context.Context, to, code string) error {
+	started := time.Now()
 	target := strings.TrimPrefix(to, "+") + "@" + m.domain
 	// 验证码放标题：139 免费短信提醒只展示约 140 字摘要，标题直达。
-	if err := sendSMTP(ctx, m.cfg, target, fmt.Sprintf("验证码 %s", code), codeBody(code)); err != nil {
+	err := sendSMTP(ctx, m.cfg, target, fmt.Sprintf("验证码 %s", code), codeBody(code))
+	metrics.Dependency("smtp", "send_mail139", err, started)
+	if err != nil {
 		return fmt.Errorf("smtp send: %w", err)
 	}
 	return nil

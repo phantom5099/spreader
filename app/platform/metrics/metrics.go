@@ -4,6 +4,10 @@
 package metrics
 
 import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -36,6 +40,15 @@ var (
 		Name: "server_cleanup_deleted_rows_total",
 		Help: "过期数据清理删除行数（恒为 0 而表在涨 = 任务没跑或保留期写错）。",
 	}, []string{"table"})
+	dependencyTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "server_dependency_calls_total",
+		Help: "Dependency calls by operation and result.",
+	}, []string{"dependency", "operation", "result"})
+	dependencyDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "server_dependency_call_duration_seconds",
+		Help:    "Dependency call duration by operation.",
+		Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2, 5},
+	}, []string{"dependency", "operation"})
 )
 
 // Filter 单条路由的 RED 指标。
@@ -51,6 +64,16 @@ func Filter(operation string) func(http.Handler) http.Handler {
 			httpDuration.WithLabelValues(operation).Observe(time.Since(start).Seconds())
 		})
 	}
+}
+
+// Dependency records a low-cardinality dependency call outcome.
+func Dependency(dependency, operation string, err error, started time.Time) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	dependencyTotal.WithLabelValues(dependency, operation, result).Inc()
+	dependencyDuration.WithLabelValues(dependency, operation).Observe(time.Since(started).Seconds())
 }
 
 // statusWriter 记录实际写出的状态码；handler 不显式 WriteHeader 时为 200。
@@ -98,29 +121,73 @@ func CleanupDeleted(table string, rows int64) {
 // ServeAdmin 管理端点：/metrics（Prometheus 抓取）+ /debug/pprof/*（诊断）。
 // 安全纪律：addr 仅绑回环或受控网段（集群环境由部署配置放宽给采集器），严禁公网。
 func ServeAdmin(addr string) *http.Server {
+	srv, err := StartAdmin(context.Background(), addr, slog.Default())
+	if err != nil {
+		slog.Default().Error("metrics server", "err", err)
+		return nil
+	}
+	return srv
+}
+
+// StartAdmin starts the management server and shuts it down with ctx.
+func StartAdmin(ctx context.Context, addr string, log *slog.Logger) (*http.Server, error) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	// pprof 处理器注册在 DefaultServeMux 上，转发前缀即可
 	mux.Handle("/debug/pprof/", http.DefaultServeMux)
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 3 * time.Second}
-	go func() { _ = srv.ListenAndServe() }()
-	return srv
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics server", "err", err)
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Error("metrics server shutdown", "err", err)
+		}
+	}()
+	return srv, nil
 }
 
 // RegisterPGPool 注册 PG 连接池指标（快照函数由持有方提供，15s 采样一次）。
 func RegisterPGPool(snap func() (total, idle, acquired, limit int)) {
+	RegisterPGPoolContext(context.Background(), snap)
+}
+
+// RegisterPGPoolContext samples PG pool state until ctx is canceled.
+func RegisterPGPoolContext(ctx context.Context, snap func() (total, idle, acquired, limit int)) {
 	g := promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "server_pg_pool_conns",
 		Help: "PG 连接池状态（饱和 = 慢查询/连接泄漏的前兆）。",
 	}, []string{"state"})
+	sample := func() {
+		t, i, a, capV := snap()
+		g.WithLabelValues("total").Set(float64(t))
+		g.WithLabelValues("idle").Set(float64(i))
+		g.WithLabelValues("acquired").Set(float64(a))
+		g.WithLabelValues("limit").Set(float64(capV))
+	}
+	sample()
 	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
 		for {
-			t, i, a, capV := snap()
-			g.WithLabelValues("total").Set(float64(t))
-			g.WithLabelValues("idle").Set(float64(i))
-			g.WithLabelValues("acquired").Set(float64(a))
-			g.WithLabelValues("limit").Set(float64(capV))
-			time.Sleep(15 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sample()
+			}
 		}
 	}()
 }

@@ -12,9 +12,9 @@
 > 复制必然过期。需要细节时去读权威文件，不要依赖本文件对它们的记忆。
 >
 > **多份 AGENTS.md 按就近原则生效**：目录级文件有 `web/AGENTS.md`（前端）、
-> `app/AGENTS.md`（Go 后端）、`app/identity/AGENTS.md`（身份模块）与 `pkg/AGENTS.md`
-> （Go 共享库）。改动某个目录内的文件时，**就近的那份优先**；本文件只覆盖仓库级规则，
-> 不重复语言级细节。
+> `app/AGENTS.md`（Go 后端）、`app/domain/<域>/AGENTS.md`（领域级，过渡期含
+> `app/identity/AGENTS.md`）与 `pkg/AGENTS.md`（Go 共享库）。改动某个目录内的文件时，
+> **就近的那份优先**；本文件只覆盖仓库级规则，不重复语言级细节。
 
 ---
 
@@ -45,38 +45,39 @@ spreader 是一个覆盖完整链路的社交媒体平台：发布内容、消�
 
 ## 2. 仓库结构（导航地图）
 
-单模块仓库（一个 `go.mod`，module 路径 `github.com/phantom5099/spreader`）。每个模块
-都是 `app/` 下的一个目录——它**不是**独立模块，也**不是**独立进程。
+单模块仓库（一个 `go.mod`，module 路径 `github.com/phantom5099/spreader`）。`app/` 采用
+**横向职责分层 × 垂直业务分域（路线 A 二维矩阵）**：第一级按运行时与架构职责切横层，第二级按接入端或业务域切纵包；
+开发期由 `cmd/server` 单进程全量装配，高流量期按第一级横层直接编译独立扩容进程，业务域**永远**不按进程拆分。
 
-**目录规则：目录跟着代码走，绝不预置。** 只有当第一行业务代码要写的时候，才创建
-`app/<module>/`。空脚手架目录会误导架构认知，而且本来也不会被 git 跟踪。
+**目录规则：目录跟着代码走，绝不预置。** 只有当第一行代码要写的时候，才创建对应的
+`app/domain/<domain>/`、`app/edge/<surface>/<feature>/` 或 `app/job/<worker>/`（现有 `app/identity/`
+为过渡目录，将在 `PR-0.2` 拆迁入二维结构）。空脚手架目录会误导架构认知，而且本来也不会被 git 跟踪。
 
 ```
 .
 ├── app/
-│   ├── cmd/server/main.go      # 进程入口：配置、基础设施、模块装配、生命周期
-│   ├── configs/                # 本进程的运行配置（不含密钥）
-│   ├── platform/               # 进程级设施，不认识任何领域类型
-│   │   ├── config/             # 配置加载
-│   │   ├── metrics/            # 按路由的 RED 指标、/metrics 与 pprof 管理端口
-│   │   └── httpx/              # panic 恢复过滤器、problem+json 编码器
-│   └── <module>/               # 每个业务模块一个包
-│       ├── <module>.go         # 唯一公开面：New(deps) + Register(routes)
-│       ├── infra.go            # 可选：模块自持的连接
-│       └── internal/           # 从 cmd/ 不可达——编译器强制
-│           ├── <domain>/       # 每个业务资源一个包
-│           └── platform/       # 适配器：DB、缓存、外部调用
-├── pkg/                        # 可复用基础设施库（目前为空；不要预先创建内容）
+│   ├── arch_test.go            # 静态架构守卫：强约束单向层间依赖与包命名边界
+│   ├── cmd/                    # 进程装配入口（默认单进程 server；高流量按角色拆 api/admin/realtime/worker）
+│   ├── configs/                # 本进程的运行配置（base 叠加，不含密钥）
+│   ├── edge/                   # 接入与跨域编排层（唯一持有 HTTP/WS 路由与传输 DTO 的横层）
+│   │   ├── client/             # C 端 /v1/* 路由、DTO 与多域并发读水合/写前置核验
+│   │   ├── admin/              # 管理端 /v1/admin/* 路由与跨域检索处置编排
+│   │   └── realtime/           # WebSocket 长连接网关与分片下行广播
+│   ├── job/                    # 异步任务层（Outbox 中继、写扩散、机审、检索同步、生命周期清理）
+│   ├── domain/                 # 纯垂直原子领域层（零 HTTP 依赖，同层严禁横向互调）
+│   │   └── <domain>/           # 唯一公开面 <domain>.go；内部模型与存储实现锁在 internal/
+│   └── platform/               # 进程级技术设施（config / metrics / httpx，不认识任何领域类型）
+├── pkg/                        # 可复用纯技术库（零 app/ 依赖；目前为空，不要预先创建内容）
 ├── deploy/
 │   ├── compose/                # 本地依赖编排（开发）
 │   └── k8s/                    # Kubernetes 清单（生产）
 ├── Dockerfile                  # 镜像构建（CGO_ENABLED=0，静态链接）
-├── web/                        # 前端（独立 Vite 工程，自带 package.json）
+├── web/                        # 前端（客户端 web/src + 管理台 web/admin，独立 Vite 工程）
 ├── .github/workflows/          # CI：ci.yml（后端）/ web-ci.yml（前端）
 └── Makefile                    # 后端开发命令入口
 ```
 
-各模块内部结构、领域包规则与每个模块的职责：见 `app/AGENTS.md`。
+各横层职责、单向依赖红线与原子领域包规则：见 `app/AGENTS.md`。
 
 ---
 
@@ -84,18 +85,19 @@ spreader 是一个覆盖完整链路的社交媒体平台：发布内容、消�
 
 | 你想做什么 | 去哪里 |
 | --- | --- |
-| 增改对外端点 | `app/<module>/<module>.go` 里的路由 + `internal/<domain>/handler.go` 里的方法 |
-| 改请求/响应体 | `app/<module>/internal/<domain>/dto.go` |
-| 改业务能力（模型 / 用例 / 仓储接口） | `app/<module>/internal/<domain>/` |
-| 改端点实现（DTO ↔ 领域对象） | `app/<module>/internal/<domain>/handler.go` |
-| 改存储 / 缓存 / 外部调用实现 | `app/<module>/internal/platform/<子包>/` |
+| 增改 C 端对外端点 / 请求响应体 / 跨域读水合 | `app/edge/client/<feature>/`（路由、DTO 与薄 Handler/Assembler） |
+| 增改管理端对外端点 / 跨域检索与处置编排 | `app/edge/admin/<feature>/` |
+| 改 WebSocket 实时长连接网关 | `app/edge/realtime/` |
+| 改异步事件消费 / Outbox 中继 / 定时清理任务 | `app/job/<worker>/` |
+| 改原子业务能力（领域模型 / 用例 / 仓储接口） | `app/domain/<domain>/internal/<subpkg>/`（由 `<domain>.go` 公开暴露） |
+| 改领域存储 / 缓存 / 外部通道适配器实现 | `app/domain/<domain>/internal/platform/<store>/` |
 | 改配置字段或配置文件 | `app/platform/config/` + `app/configs/` |
-| 改进程启动逻辑 | `app/cmd/server/main.go` |
-| 改可复用基础设施库 | `pkg/` |
-| 改前端页面 | `web/src/pages/` |
-| 改前端组件 | `web/src/components/<module>/`（目录名与模块对应） |
-| 改前端数据访问 | `web/src/mocks/api.ts`（唯一数据入口；细节见 `web/AGENTS.md`） |
-| 改前端类型定义 | `web/src/types/` |
+| 改进程装配与启动逻辑 | `app/cmd/server/main.go`（及按角色入口 `app/cmd/*`） |
+| 改可复用纯技术共享库 | `pkg/`（约束见 `pkg/AGENTS.md`） |
+| 改前端客户端页面 / 管理台页面 | `web/src/pages/` / `web/admin/pages/` |
+| 改前端组件 | `web/src/components/<module>/`（客户端）/ `web/admin/components/`（管理台） |
+| 改前端数据访问 | `web/src/mocks/api.ts`（客户端）/ `web/admin/mocks/adminApi.ts`（管理台；见 `web/AGENTS.md`） |
+| 改前端类型定义 | `web/src/types/` / `web/admin/types.ts` |
 | 改前端全局状态 | `web/src/stores/`（Zustand） |
 | 改前端设计令牌 / 主题 | `web/src/styles/` |
 | 改构建、镜像或 CI | `Makefile`、`Dockerfile`、`deploy/`、`.github/workflows/` |
@@ -164,17 +166,18 @@ spreader 是一个覆盖完整链路的社交媒体平台：发布内容、消�
 
 ### 5.3 契约与接口约定
 
-- **HTTP 面就是契约。** 没有 IDL、没有代码生成：路由在 `app/<module>/<module>.go` 里显式注册，
-  请求体是 `internal/<domain>/dto.go` 里的普通结构体。
-- **模块间调用走 Go 接口。** 同一进程，不做任何序列化：消费方声明一个窄接口，
-  `cmd/` 注入实现（见 `app/AGENTS.md`）。模块之间只能 import 对方的公开包；
-  `internal/` 跨模块由编译器挡住。
+- **HTTP/WS 面就是契约，统一收口在 `app/edge/`。** 没有 IDL、没有代码生成：路由与传输 DTO 只在
+  `app/edge/{client,admin,realtime}` 中显式声明，`app/domain/*` 保持纯 Go 协议无关。
+- **单向层间依赖与窄接口注入。** 依赖方向固定为 `cmd → {edge, job} → domain → platform → pkg`，
+  由 `app/arch_test.go` 自动拦截违规引用。`domain/*` 同层之间严禁互相 import；跨层或跨模块调用在消费方声明窄 Go 接口，
+  由 `cmd/` 装配注入，且跨包只能引用公开包（`internal/` 由编译器强制隔离）。
 - **JSON 约定**（没有 schema 工具校验，必须自觉）：字段名 `snake_case`；64 位整数保持数字类型；
   枚举用大写字符串名（`LOGIN_TYPE_PHONE_OTP`）；可选字段为空时省略。
 - **业务错误码**是带类型的字符串常量（`login.ErrorReason`），不用内联字面量，且属于公开契约——
   改名就是破坏性变更。
 - 对外错误体统一为 `application/problem+json`（RFC 9457），并带机器可读的业务码。
-- **同一份状态只有一个写入者**：某类状态只有归属模块能写，其它模块只能读或提交变更请求。
+- **同一份状态只有一个写入者**：某类状态只有唯一归属 `domain` 能写；跨域读水合在 `edge/` 并发完成，
+  跨域状态推进经事务发件箱交由 `job/` 异步编排，严禁跨 `domain` 开启数据库大事务。
 - **配置与密钥**：镜像里不含配置和密钥，全部由环境注入。绝不提交密钥、证书或 `.env`（另见 §10）。
 - **私有文档**：`docs-hide/` 与 `docs-ignore/` 在 `.gitignore` 里，不提交（用途：§9）。
 
@@ -201,8 +204,9 @@ spreader 是一个覆盖完整链路的社交媒体平台：发布内容、消�
 ### 6.2 本项目的命令
 
 - 后端全量门禁：`make check` —— 与 CI 同一串命令（build → vet → lint → test `-race`）。
-- 后端收窄：`go test ./app/<module>/...`，只测你动过的包。不要一上来跑全量（§6.3）。
-- 包范围固定用 `./app/...`，绝不用 `./...`：`./...` 会扫到 `web/node_modules` 里的第三方 Go 包，
+- 后端收窄：`go test ./app/domain/<domain>/...`、`go test ./app/edge/...` 或架构边界检查 `go test ./app/`，
+  只测你动过的包。不要一上来跑全量（§6.3）。
+- 包范围固定用 `./app/... ./pkg/...`，绝不用 `./...`：`./...` 会扫到 `web/node_modules` 里的第三方 Go 包，
   那个目录只有 `npm install` 之后才存在，于是扫到的包集合取决于机器。
 - `-race` 需要 `CGO_ENABLED=1` 加 C 工具链。本地跑不了就交给 CI——不要删 `-race`，
   否则本地那次就不再是 CI 的忠实副本。
@@ -307,5 +311,5 @@ Prometheus `19090`、Grafana `13000`。
 ## 11. 修改本文件
 
 - 本文件是**活文档**。项目结构、命令或约定变化时应更新它——但**只在用户明确要求时**。
-- 语言级细节属于各目录文件（`web/AGENTS.md` / `app/AGENTS.md` / `app/identity/AGENTS.md` /
-  `pkg/AGENTS.md`），不要让它们回流到这里。
+- 语言级细节属于各目录文件（`web/AGENTS.md` / `app/AGENTS.md` / `app/domain/<域>/AGENTS.md`
+  （过渡期含 `app/identity/AGENTS.md`）/ `pkg/AGENTS.md`），不要让它们回流到这里。
