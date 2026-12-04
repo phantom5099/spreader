@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/phantom5099/spreader/app/identity/internal/session"
+	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
 var (
@@ -15,11 +16,14 @@ var (
 
 // Create 实现 session.Store。
 func (p *Pool) Create(ctx context.Context, s *session.Session) error {
+	started := time.Now()
 	_, err := p.p.Exec(ctx,
 		`INSERT INTO sessions (id, user_id, family_id, device_id, platform, rt_hash, expires_at)
 		 VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7)`,
 		s.ID, s.UserID, s.FamilyID, s.DeviceID, s.Platform, s.RTHash,
 		time.Unix(s.ExpiresAtUnix, 0))
+	err = sessionDependency("sessions.create", err)
+	metrics.Dependency("postgres", "sessions.create", err, started)
 	return err
 }
 
@@ -38,7 +42,7 @@ func (p *Pool) GetByTokenHash(ctx context.Context, rtHash string) (*session.Sess
 		return nil, session.ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, sessionDependency("sessions.get", err)
 	}
 	if revokedAt != nil {
 		s.Revoked = true
@@ -48,16 +52,21 @@ func (p *Pool) GetByTokenHash(ctx context.Context, rtHash string) (*session.Sess
 
 // RotateToken 实现 session.Store：原子 CAS 轮换，0 行命中 = 并发刷新/重放。
 func (p *Pool) RotateToken(ctx context.Context, id, oldHash, newHash string, newExpiresUnix int64) error {
+	started := time.Now()
 	tag, err := p.p.Exec(ctx,
 		`UPDATE sessions SET rt_hash=$3, expires_at=$4, last_seen_at=now()
 		  WHERE id=$1::uuid AND rt_hash=$2 AND revoked_at IS NULL`,
 		id, oldHash, newHash, time.Unix(newExpiresUnix, 0))
 	if err != nil {
+		err = sessionDependency("sessions.rotate", err)
+		metrics.Dependency("postgres", "sessions.rotate", err, started)
 		return err
 	}
 	if tag.RowsAffected() == 0 {
+		metrics.Dependency("postgres", "sessions.rotate", session.ErrReplayed, started)
 		return session.ErrReplayed
 	}
+	metrics.Dependency("postgres", "sessions.rotate", nil, started)
 	return nil
 }
 
@@ -67,18 +76,18 @@ func (p *Pool) RevokeFamily(ctx context.Context, familyID string) ([]string, err
 		`UPDATE sessions SET revoked_at=now() WHERE family_id=$1::uuid AND revoked_at IS NULL
 		 RETURNING user_id::text`, familyID)
 	if err != nil {
-		return nil, err
+		return nil, sessionDependency("sessions.revoke", err)
 	}
 	defer rows.Close()
 	var users []string
 	for rows.Next() {
 		var u string
 		if err := rows.Scan(&u); err != nil {
-			return nil, err
+			return nil, sessionDependency("sessions.revoke.scan", err)
 		}
 		users = append(users, u)
 	}
-	return users, rows.Err()
+	return users, sessionDependency("sessions.revoke.rows", rows.Err())
 }
 
 // TokenVersionOf 实现 session.VersionSource（token_version 事实源：users.token_version）。
@@ -89,7 +98,7 @@ func (p *Pool) TokenVersionOf(ctx context.Context, userID string) (int64, error)
 	if errors.Is(err, ErrNotFound) {
 		return 0, session.ErrNotFound
 	}
-	return ver, err
+	return ver, sessionDependency("users.token_version", err)
 }
 
 // WriteLoginAudit 供事件出口批量写入审计（cmd/ 以适配器注入，不引接口）。
@@ -108,10 +117,14 @@ func (p *Pool) WriteLoginAudit(ctx context.Context, rows []LoginAuditRow) error 
 	defer func() { _ = br.Close() }()
 	for range rows {
 		if _, err := br.Exec(); err != nil {
-			return err
+			return sessionDependency("login_audit.write", err)
 		}
 	}
 	return nil
+}
+
+func sessionDependency(operation string, err error) error {
+	return session.WrapDependency(operation, err)
 }
 
 // LoginAuditRow 审计行（与事件载荷字段一一对应）。

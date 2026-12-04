@@ -71,6 +71,22 @@ import {
 let apiBaseUrl = '/v1/admin';
 let tokenProvider: (() => string | null) | null = null;
 
+export class AdminApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly requestId: string | null;
+
+  constructor(message: string, details: { status: number; code?: string; retryable?: boolean; requestId?: string | null }) {
+    super(message);
+    this.name = 'AdminApiError';
+    this.status = details.status;
+    this.code = details.code ?? 'INTERNAL';
+    this.retryable = details.retryable ?? false;
+    this.requestId = details.requestId ?? null;
+  }
+}
+
 export function configureAdminApi(opts: {
   baseUrl?: string;
   getToken?: () => string | null;
@@ -83,6 +99,28 @@ export function configureAdminApi(opts: {
 export function authHeaders(): Record<string, string> {
   const token = tokenProvider?.() ?? null;
   return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export async function requestAdminJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  Object.entries(authHeaders()).forEach(([key, value]) => headers.set(key, value));
+  headers.set('Accept', 'application/json, application/problem+json');
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const response = await fetch(`${apiBaseUrl}/${path.replace(/^\//, '')}`, { ...init, headers });
+  const requestId = response.headers.get('X-Request-ID');
+  const body = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!response.ok) {
+    throw new AdminApiError(
+      typeof body?.detail === 'string' ? body.detail : `request failed with status ${response.status}`,
+      {
+        status: response.status,
+        code: typeof body?.code === 'string' ? body.code : undefined,
+        retryable: typeof body?.retryable === 'boolean' ? body.retryable : undefined,
+        requestId,
+      },
+    );
+  }
+  return body as T;
 }
 
 /** 当前 API 基地址（默认 /v1/admin，可由 configureAdminApi 覆盖） */

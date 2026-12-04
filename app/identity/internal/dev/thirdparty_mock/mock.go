@@ -79,8 +79,14 @@ func (p *Provider) IssueCode(ctx context.Context, state string) (string, error) 
 	if state == "" {
 		return "", login.EOauthStateInvalid()
 	}
-	ident := p.deriveIdentity(state)
-	code := randomHex(16)
+	ident, err := p.deriveIdentity(state)
+	if err != nil {
+		return "", err
+	}
+	code, err := randomHex(16)
+	if err != nil {
+		return "", err
+	}
 	if err := p.store.SaveCode(ctx, code, &login.ThirdPartyCodePayload{
 		Provider:   ProviderName,
 		AppID:      ident.AppID,
@@ -96,7 +102,7 @@ func (p *Provider) IssueCode(ctx context.Context, state string) (string, error) 
 
 // deriveIdentity 派生并固定模拟身份：池非空取池内确定分配；否则随机派生 mock_ 前缀。
 // subject_id（模拟 unionid）与 external_id 同源派生：同一次「用户」在多端授权可稳定归并。
-func (p *Provider) deriveIdentity(state string) login.ThirdPartyIdentity {
+func (p *Provider) deriveIdentity(state string) (login.ThirdPartyIdentity, error) {
 	if len(p.cfg.ExternalIDPool) > 0 {
 		idx := fnv32(state) % uint32(len(p.cfg.ExternalIDPool))
 		ext := p.cfg.ExternalIDPool[idx]
@@ -105,14 +111,17 @@ func (p *Provider) deriveIdentity(state string) login.ThirdPartyIdentity {
 			Provider: ProviderName, AppID: p.cfg.AppID,
 			ExternalID: ext, SubjectID: sub,
 			Nickname: "Mock用户", AvatarURL: "https://mock.example/avatar/" + ext + ".png",
-		}
+		}, nil
 	}
-	suffix := randomHex(8)
+	suffix, err := randomHex(8)
+	if err != nil {
+		return login.ThirdPartyIdentity{}, err
+	}
 	return login.ThirdPartyIdentity{
 		Provider: ProviderName, AppID: p.cfg.AppID,
 		ExternalID: "mock_openid_" + suffix, SubjectID: "mock_unionid_" + suffix,
 		Nickname: "Mock用户", AvatarURL: "https://mock.example/avatar/" + suffix + ".png",
-	}
+	}, nil
 }
 
 // CallbackRedirect 授权完成后浏览器应跳转的回跳地址（携 code + state）。
@@ -121,10 +130,12 @@ func (p *Provider) CallbackRedirect(code, state string) string {
 		url.QueryEscape(code), url.QueryEscape(state))
 }
 
-func randomHex(n int) string {
+func randomHex(n int) (string, error) {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func fnv32(s string) uint32 {

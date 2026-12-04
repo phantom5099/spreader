@@ -3,10 +3,30 @@ package login
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // ErrNotFound 仓储统一哨兵：查询目标不存在。驱动错误不得穿透到领域层。
 var ErrNotFound = notFoundError{}
+
+// DependencyError classifies an infrastructure failure without exposing its driver type to callers.
+type DependencyError struct {
+	Operation string
+	Cause     error
+}
+
+func (e *DependencyError) Error() string {
+	return fmt.Sprintf("%s: dependency unavailable", e.Operation)
+}
+func (e *DependencyError) Unwrap() error { return e.Cause }
+
+// WrapDependency converts a driver failure into a stable domain-facing error.
+func WrapDependency(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &DependencyError{Operation: operation, Cause: err}
+}
 
 type notFoundError struct{}
 

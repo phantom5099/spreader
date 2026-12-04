@@ -4,6 +4,7 @@
 package httpx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,8 @@ import (
 func Recovery(log *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer func() {
+			ctx := r.Context()
+			defer func(ctx context.Context) {
 				rec := recover()
 				if rec == nil {
 					return
@@ -30,6 +32,7 @@ func Recovery(log *slog.Logger) func(http.Handler) http.Handler {
 					"panic", fmt.Sprint(rec),
 					"method", r.Method,
 					"path", r.URL.Path,
+					"request_id", RequestID(ctx),
 					"stack", string(debug.Stack()),
 				)
 				w.Header().Set("Content-Type", "application/problem+json")
@@ -41,7 +44,7 @@ func Recovery(log *slog.Logger) func(http.Handler) http.Handler {
 					"code":   "INTERNAL",
 					"detail": "internal server error",
 				})
-			}()
+			}(ctx)
 			next.ServeHTTP(w, r)
 		})
 	}

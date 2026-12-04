@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -123,18 +124,23 @@ func (i *Issuer) issueAT(ctx context.Context, userID string, ver int64, familyID
 	return token, jti, exp, nil
 }
 
-func newRT() (raw, hash string) {
+func newRT() (raw, hash string, err error) {
 	b := make([]byte, 32)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", err
+	}
 	raw = hex.EncodeToString(b)
 	sum := sha256.Sum256([]byte(raw))
-	return raw, hex.EncodeToString(sum[:])
+	return raw, hex.EncodeToString(sum[:]), nil
 }
 
 // Issue 签发 AT + RT，会话行落 PG（事实源）。
 func (i *Issuer) Issue(ctx context.Context, userID string, ver int64, deviceID, platform string) (access, refresh string, expiresIn int64, err error) {
 	family := uuid.NewString()
-	rawRT, rtHash := newRT()
+	rawRT, rtHash, err := newRT()
+	if err != nil {
+		return "", "", 0, err
+	}
 	now := i.now()
 	rtExp := now.Add(i.cfg.RTTTL)
 	if cerr := i.store.Create(ctx, &Session{
@@ -177,19 +183,11 @@ func (i *Issuer) Refresh(ctx context.Context, rawRefresh, deviceID string) (acce
 		return i.revokeFamily(ctx, s.UserID, s.FamilyID, "revoked")
 	}
 
-	newRaw, newHash := newRT()
+	newRaw, newHash, err := newRT()
+	if err != nil {
+		return "", "", 0, "", err
+	}
 	newExp := i.now().Add(i.cfg.RTTTL)
-	if rerr := i.store.RotateToken(ctx, s.ID, presented, newHash, newExp.Unix()); rerr != nil {
-		if errors.Is(rerr, ErrReplayed) {
-			// 并发刷新/重放：检测到重放，撤销整个 family（攻击者与真实用户同时下线，逼重新登录）。
-			return i.revokeFamily(ctx, s.UserID, s.FamilyID, "replay")
-		}
-		return "", "", 0, "", rerr
-	}
-	// 旧指纹进入重放检测路由表，TTL = RT 寿命。
-	if serr := i.rev.SaveUsedRT(ctx, presented, s.FamilyID, int64(i.cfg.RTTTL.Seconds())); serr != nil {
-		return "", "", 0, "", serr
-	}
 	ver, err := i.ver.TokenVersionOf(ctx, s.UserID)
 	if err != nil {
 		return "", "", 0, "", err
@@ -197,6 +195,18 @@ func (i *Issuer) Refresh(ctx context.Context, rawRefresh, deviceID string) (acce
 	access, _, _, err = i.issueAT(ctx, s.UserID, ver, s.FamilyID)
 	if err != nil {
 		return "", "", 0, "", err
+	}
+	// Record the old token before committing the rotation. If the index write fails,
+	// the current token remains valid and the caller can retry safely.
+	if serr := i.rev.SaveUsedRT(ctx, presented, s.FamilyID, int64(i.cfg.RTTTL.Seconds())); serr != nil {
+		return "", "", 0, "", serr
+	}
+	if rerr := i.store.RotateToken(ctx, s.ID, presented, newHash, newExp.Unix()); rerr != nil {
+		if errors.Is(rerr, ErrReplayed) {
+			// 并发刷新/重放：检测到重放，撤销整个 family（攻击者与真实用户同时下线，逼重新登录）。
+			return i.revokeFamily(ctx, s.UserID, s.FamilyID, "replay")
+		}
+		return "", "", 0, "", rerr
 	}
 	_ = deviceID
 	return access, newRaw, int64(i.cfg.ATTTL.Seconds()), s.UserID, nil
@@ -237,7 +247,7 @@ func (i *Issuer) Revoke(ctx context.Context, a login.AuthInfo) error {
 // Redis 不可用时降级放行 + 由实现层告警——事实源仍在 PG，缓存故障不扩大为全员掉线。
 func (i *Issuer) VerifyAndAuthorize(ctx context.Context, bearer string) (*login.AuthInfo, error) {
 	tok, err := jwt.Parse(bearer, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, errors.New("unexpected signing method")
 		}
 		return []byte(i.cfg.ATSecret), nil
@@ -252,8 +262,8 @@ func (i *Issuer) VerifyAndAuthorize(ctx context.Context, bearer string) (*login.
 	userID, _ := claims["sub"].(string)
 	sid, _ := claims["sid"].(string)
 	jti, _ := claims["jti"].(string)
-	verF, _ := claims["ver"].(float64)
-	if userID == "" || jti == "" {
+	verF, verOK := claims["ver"].(float64)
+	if userID == "" || sid == "" || jti == "" || !verOK || verF < 0 || math.Trunc(verF) != verF {
 		return nil, ETokenInvalidMsg("invalid claims")
 	}
 	// claims 形状由签发方保证（验签已过）；exp 缺失按无效令牌处理（jwt 库默认不强制 exp）

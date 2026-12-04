@@ -1,15 +1,18 @@
-package login
+package http
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/go-kratos/kratos/v3/encoding/json" // 注册 application/json codec
+	kerrors "github.com/go-kratos/kratos/v3/errors"
 	khttp "github.com/go-kratos/kratos/v3/transport/http"
 )
 
@@ -153,5 +156,47 @@ func TestLoginEndpointRejectsMalformedBody(t *testing.T) {
 	}
 	if h.sessions.issued != 0 {
 		t.Fatalf("must not issue a session, issued=%d", h.sessions.issued)
+	}
+}
+
+func TestLoginEndpointRejectsMultipleCredentials(t *testing.T) {
+	h := newLoginHarness()
+	w := postJSON(t, newMux(h), "/v1/auth/login", `{"type":"LOGIN_TYPE_PHONE_OTP","phone_otp":{"nation":"+86","phone":"13800000000","code":"123456"},"password":{"identifier":"u@example.com","password":"x"}}`)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+	}
+	if h.sessions.issued != 0 {
+		t.Fatalf("must not issue a session, issued=%d", h.sessions.issued)
+	}
+}
+
+func TestLoginEndpointRejectsMismatchedCredential(t *testing.T) {
+	h := newLoginHarness()
+	w := postJSON(t, newMux(h), "/v1/auth/login", `{"type":"LOGIN_TYPE_PASSWORD","phone_otp":{"nation":"+86","phone":"13800000000","code":"123456"}}`)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRequestBodyLimit(t *testing.T) {
+	h := newLoginHarness()
+	w := postJSON(t, newMux(h), "/v1/auth/login", strings.Repeat("x", maxRequestBodyBytes+1))
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413; body = %s", w.Code, w.Body.String())
+	}
+}
+
+func TestMapErrorSanitizesUnknownCause(t *testing.T) {
+	root := errors.New("postgres password=secret")
+	mapped := MapError(root)
+	se := kerrors.FromError(mapped)
+	if se.Code != http.StatusInternalServerError || se.Reason != internalErrorReason || se.Message != internalErrorDetail {
+		t.Fatalf("status error = %#v", se)
+	}
+	if !errors.Is(mapped, root) {
+		t.Fatalf("mapped error lost internal cause")
 	}
 }

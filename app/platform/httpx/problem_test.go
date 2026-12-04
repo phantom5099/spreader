@@ -32,7 +32,7 @@ func TestProblemEncoderMapsDeadlineExceeded(t *testing.T) {
 	if body["code"] != ReasonTimeout {
 		t.Fatalf("code = %v, want %s", body["code"], ReasonTimeout)
 	}
-	if body["retryable"] != "true" {
+	if retryable, ok := body["retryable"].(bool); !ok || !retryable {
 		t.Fatalf("retryable = %v, want true", body["retryable"])
 	}
 	// 内部实现细节不能回给客户端。
@@ -58,5 +58,28 @@ func TestProblemEncoderKeepsBusinessError(t *testing.T) {
 	}
 	if body["code"] != "IAM_OTP_SEND_TOO_FREQUENT" {
 		t.Fatalf("code = %v", body["code"])
+	}
+	if retryable, ok := body["retryable"].(bool); !ok || !retryable {
+		t.Fatalf("retryable = %v, want true", body["retryable"])
+	}
+}
+
+func TestProblemEncoderSanitizesUnknownError(t *testing.T) {
+	err := fmt.Errorf("postgres: password=secret: connection refused")
+	w := httptest.NewRecorder()
+	ProblemEncoder()(w, httptest.NewRequest(http.MethodGet, "/v1/me", nil), err)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", w.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["code"] != ReasonInternal || body["detail"] != internalDetail {
+		t.Fatalf("body = %v, want sanitized internal problem", body)
+	}
+	if body["detail"] == err.Error() {
+		t.Fatalf("internal error leaked: %v", body["detail"])
 	}
 }

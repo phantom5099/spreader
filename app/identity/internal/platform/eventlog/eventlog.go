@@ -8,6 +8,7 @@ import (
 
 	"github.com/phantom5099/spreader/app/identity/internal/login"
 	"github.com/phantom5099/spreader/app/identity/internal/session"
+	"github.com/phantom5099/spreader/app/platform/httpx"
 	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
@@ -51,34 +52,37 @@ func NewSink(log *slog.Logger, audit AuditWriter) *Sink {
 }
 
 // UserCreated 实现 login.EventSink（设计上供通知/信息流/搜索消费，均未上线）。
-func (s *Sink) UserCreated(_ context.Context, userID string) {
+func (s *Sink) UserCreated(ctx context.Context, userID string) {
 	metrics.BusinessEvent("user.created", "")
-	s.log.Info("user.created", "user_id", userID)
+	s.log.InfoContext(ctx, "user.created", "user_id", userID, "request_id", httpx.RequestID(ctx))
 }
 
 // LoginSucceeded 实现 login.EventSink。
 func (s *Sink) LoginSucceeded(ctx context.Context, e *login.LoginEvent) {
 	metrics.BusinessEvent("login.succeeded", e.Reason)
-	s.log.Info("login.succeeded",
+	s.log.InfoContext(ctx, "login.succeeded",
 		"user_id", e.UserID, "login_type", e.LoginType,
-		"identifier_masked", e.IdentifierMasked, "ip", e.IP, "device_id", e.DeviceID)
+		"identifier_masked", e.IdentifierMasked, "ip", e.IP, "device_id", e.DeviceID,
+		"request_id", httpx.RequestID(ctx))
 	s.writeAudit(ctx, e)
 }
 
 // LoginFailed 实现 login.EventSink：被锁定/爆破的信号来源。
 func (s *Sink) LoginFailed(ctx context.Context, e *login.LoginEvent) {
 	metrics.BusinessEvent("login.failed", e.Reason)
-	s.log.Info("login.failed",
+	s.log.InfoContext(ctx, "login.failed",
 		"user_id", e.UserID, "login_type", e.LoginType, "reason", e.Reason,
-		"identifier_masked", e.IdentifierMasked, "ip", e.IP, "device_id", e.DeviceID)
+		"identifier_masked", e.IdentifierMasked, "ip", e.IP, "device_id", e.DeviceID,
+		"request_id", httpx.RequestID(ctx))
 	s.writeAudit(ctx, e)
 }
 
 // SessionRevoked 实现 session.Events（设计上供 realtime 关长连接，未上线）。
-func (s *Sink) SessionRevoked(_ context.Context, userID, sessionID, familyID, reason string) {
+func (s *Sink) SessionRevoked(ctx context.Context, userID, sessionID, familyID, reason string) {
 	metrics.BusinessEvent("session.revoked", reason)
-	s.log.Info("session.revoked",
-		"user_id", userID, "session_id", sessionID, "family_id", familyID, "reason", reason)
+	s.log.InfoContext(ctx, "session.revoked",
+		"user_id", userID, "session_id", sessionID, "family_id", familyID, "reason", reason,
+		"request_id", httpx.RequestID(ctx))
 }
 
 // writeAudit 审计失败不阻断登录，但必须可观测：静默吞错正是上一版丢数据的原因。

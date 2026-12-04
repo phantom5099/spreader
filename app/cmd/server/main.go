@@ -60,6 +60,10 @@ func run() int {
 		log.Error("load config", "err", err)
 		return 1
 	}
+	if err := cfg.Validate(); err != nil {
+		log.Error("validate config", "err", err)
+		return 1
+	}
 	production := strings.ToLower(config.Env("APP_ENV")) == "production"
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -73,8 +77,19 @@ func run() int {
 	defer infra.Close()
 
 	// ── 管理端点：/metrics + /debug/pprof（严禁公网；集群环境放宽给采集器）──
-	metrics.ServeAdmin(firstNonEmptyStr(cfg.Metrics.Addr, "127.0.0.1:9100"))
-	metrics.RegisterPGPool(infra.PGPoolStats)
+	admin, err := metrics.StartAdmin(ctx, firstNonEmptyStr(cfg.Metrics.Addr, "127.0.0.1:9100"), log)
+	if err != nil {
+		log.Error("metrics server", "err", err)
+		return 1
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := admin.Shutdown(shutdownCtx); err != nil {
+			log.Error("metrics server shutdown", "err", err)
+		}
+	}()
+	metrics.RegisterPGPoolContext(ctx, infra.PGPoolStats)
 
 	startCleanup(ctx, log, infra)
 
@@ -103,7 +118,8 @@ func run() int {
 		// 两次）外部短信/邮件调用，1s 必然超时。此处只做兜底，各路由的真实预算在 login/handler.go 内收窄。
 		khttp.Timeout(reqTimeout),
 		// 手写路由不走 kratos 的 ctx.Middleware 链，横切设施必须挂在 net/http 层（Filter）。
-		// metrics 是 per-route 的（见 identity.Register），这里只剩 panic 兜底。
+		// metrics 是 per-route 的（见 identity.Register），这里挂 request ID 与 panic 兜底。
+		khttp.Filter(httpx.RequestIDMiddleware),
 		khttp.Filter(httpx.Recovery(log)),
 		khttp.ErrorEncoder(httpx.ProblemEncoder()),
 	)
@@ -111,7 +127,15 @@ func run() int {
 	// 进程级健康检查：与业务路径分开，探针不占用模块的 URL 命名空间。
 	hs.Route("").GET("/healthz", func(ctx khttp.Context) error {
 		return ctx.JSON(http.StatusOK, map[string]string{"status": "ok"})
-	})
+	}, metrics.Filter("GET /healthz"))
+	hs.Route("").GET("/readyz", func(ctx khttp.Context) error {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := infra.Ready(checkCtx); err != nil {
+			return err
+		}
+		return ctx.JSON(http.StatusOK, map[string]string{"status": "ready"})
+	}, metrics.Filter("GET /readyz"))
 
 	app := kratos.New(
 		kratos.Name("spreader"),

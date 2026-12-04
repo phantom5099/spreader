@@ -56,6 +56,9 @@ func New(ctx context.Context, dsn string) (*Pool, error) {
 // Close 释放连接池。
 func (p *Pool) Close() { p.p.Close() }
 
+// Ping checks database readiness without changing application state.
+func (p *Pool) Ping(ctx context.Context) error { return p.p.Ping(ctx) }
+
 // migrate 依序执行未应用的迁移（schema_migrations 记账）。
 func (p *Pool) migrate(ctx context.Context) error {
 	if _, err := p.p.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (

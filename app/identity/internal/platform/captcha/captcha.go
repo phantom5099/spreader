@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"strings"
 	"time"
 
@@ -62,8 +63,18 @@ func (s *Selfhosted) Issue(ctx context.Context, req *login.ChallengeRequest) (*l
 			return nil, login.ETooManyAttempts()
 		}
 	}
-	a, b := randInt(99), randInt(99)
-	id := randHex(16)
+	a, err := randInt(99)
+	if err != nil {
+		return nil, err
+	}
+	b, err := randInt(99)
+	if err != nil {
+		return nil, err
+	}
+	id, err := randHex(16)
+	if err != nil {
+		return nil, err
+	}
 	if err := s.store.SaveChallenge(ctx, id, fmt.Sprintf("%d", a+b), s.ttlSec); err != nil {
 		return nil, err
 	}
@@ -178,16 +189,23 @@ func (p *Policy) counterErr(op string, err error) {
 	}
 }
 
-func randInt(limit int) int {
-	b := make([]byte, 2)
-	_, _ = rand.Read(b)
-	return int(b[0])<<8%(limit+1) + int(b[1])%(limit+1)
+func randInt(limit int) (int, error) {
+	if limit < 0 {
+		return 0, fmt.Errorf("negative random limit: %d", limit)
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit+1)))
+	if err != nil {
+		return 0, err
+	}
+	return int(n.Int64()), nil
 }
 
-func randHex(n int) string {
+func randHex(n int) (string, error) {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 var (

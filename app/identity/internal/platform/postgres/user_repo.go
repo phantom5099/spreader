@@ -3,8 +3,10 @@ package postgres
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/phantom5099/spreader/app/identity/internal/login"
+	"github.com/phantom5099/spreader/app/platform/metrics"
 )
 
 // Compile-time interface checks（接口由 login 域声明，本包实现；session 域接口见 session_repo.go）。
@@ -26,7 +28,7 @@ func scanUser(row pgxRow) (*login.User, error) {
 		if errors.Is(err, ErrNotFound) {
 			return nil, login.ErrNotFound
 		}
-		return nil, err
+		return nil, login.WrapDependency("users.scan", err)
 	}
 	if phone != nil {
 		u.Phone = *phone
@@ -46,20 +48,29 @@ func scanUser(row pgxRow) (*login.User, error) {
 
 // GetByID 实现 login.UserRepository。
 func (p *Pool) GetByID(ctx context.Context, id string) (*login.User, error) {
-	return scanUser(p.p.QueryRow(ctx,
+	started := time.Now()
+	u, err := scanUser(p.p.QueryRow(ctx,
 		`SELECT `+userCols+` FROM users WHERE id=$1::uuid`, id))
+	metrics.Dependency("postgres", "users.get_by_id", err, started)
+	return u, err
 }
 
 // GetByPhone 实现 login.UserRepository。
 func (p *Pool) GetByPhone(ctx context.Context, e164 string) (*login.User, error) {
-	return scanUser(p.p.QueryRow(ctx,
+	started := time.Now()
+	u, err := scanUser(p.p.QueryRow(ctx,
 		`SELECT `+userCols+` FROM users WHERE phone=$1`, e164))
+	metrics.Dependency("postgres", "users.get_by_phone", err, started)
+	return u, err
 }
 
 // GetByEmail 实现 login.UserRepository。
 func (p *Pool) GetByEmail(ctx context.Context, lower string) (*login.User, error) {
-	return scanUser(p.p.QueryRow(ctx,
+	started := time.Now()
+	u, err := scanUser(p.p.QueryRow(ctx,
 		`SELECT `+userCols+` FROM users WHERE email=$1`, lower))
+	metrics.Dependency("postgres", "users.get_by_email", err, started)
+	return u, err
 }
 
 // CreatePhoneUser 实现 login.UserRepository：唯一约束 (phone) 仲裁 + 回查，无空窗。
@@ -68,11 +79,12 @@ func (p *Pool) CreatePhoneUser(ctx context.Context, e164 string) (*login.User, b
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO users (phone) VALUES ($1) ON CONFLICT (phone) DO NOTHING`, e164)
 		if err != nil {
-			return nil, false, err
+			return nil, false, login.WrapDependency("users.create_phone", err)
 		}
-		u, err := p.GetByPhone(ctx, e164)
+		u, err := scanUser(tx.QueryRow(ctx,
+			`SELECT `+userCols+` FROM users WHERE phone=$1`, e164))
 		if err != nil {
-			return nil, false, err
+			return nil, false, login.WrapDependency("users.create_phone", err)
 		}
 		return u, tag.RowsAffected() == 1, nil
 	})
@@ -84,11 +96,12 @@ func (p *Pool) CreateEmailUser(ctx context.Context, lower string) (*login.User, 
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO NOTHING`, lower)
 		if err != nil {
-			return nil, false, err
+			return nil, false, login.WrapDependency("users.create_email", err)
 		}
-		u, err := p.GetByEmail(ctx, lower)
+		u, err := scanUser(tx.QueryRow(ctx,
+			`SELECT `+userCols+` FROM users WHERE email=$1`, lower))
 		if err != nil {
-			return nil, false, err
+			return nil, false, login.WrapDependency("users.create_email", err)
 		}
 		return u, tag.RowsAffected() == 1, nil
 	})
@@ -99,18 +112,18 @@ func (p *Pool) CreateEmailUser(ctx context.Context, lower string) (*login.User, 
 func (p *Pool) createUser(ctx context.Context, fn func(tx pgxTx) (*login.User, bool, error)) (*login.User, bool, error) {
 	tx, err := p.p.Begin(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, false, login.WrapDependency("users.begin", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, lerr := tx.Exec(ctx, "SET LOCAL lock_timeout = '3s'"); lerr != nil {
-		return nil, false, lerr // 冲突时快速失败而非堆积（§4.8）
+		return nil, false, login.WrapDependency("users.lock_timeout", lerr) // 冲突时快速失败而非堆积（§4.8）
 	}
 	u, created, err := fn(tx)
 	if err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, false, err
+		return nil, false, login.WrapDependency("users.commit", err)
 	}
 	return u, created, nil
 }
@@ -124,5 +137,5 @@ func (p *Pool) GetPasswordHash(ctx context.Context, identifier string) (string, 
 	if errors.Is(err, ErrNotFound) {
 		return "", login.ErrNotFound
 	}
-	return phc, err
+	return phc, login.WrapDependency("credentials.get_password_hash", err)
 }

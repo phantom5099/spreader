@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,17 +23,20 @@ type Config struct {
 		Addr string `yaml:"addr"` // 管理端点（/metrics + pprof）；Prometheus 容器采集时需 0.0.0.0
 	}
 	Login struct {
-		DisabledTypes []string `yaml:"disabled_types"` // 停用的登录方式（phone_otp/email_otp/password/thirdparty）
+		DisabledTypes   []string `yaml:"disabled_types"` // 停用的登录方式（phone_otp/email_otp/password/thirdparty）
+		StateTTLSeconds int64    `yaml:"state_ttl_seconds"`
+		CodeTTLSeconds  int64    `yaml:"code_ttl_seconds"`
 	}
 	Database struct {
 		DSNEnv string `yaml:"dsn_env"` // 真实 DSN 走环境变量
 	}
 	Redis struct {
-		Mode       string   `yaml:"mode"`        // standalone | cluster | sentinel
-		Addrs      []string `yaml:"addrs"`       // standalone 1 个；cluster/sentinel 填全部节点
-		MasterName string   `yaml:"master_name"` // 仅 sentinel 必填
-		Password   string   `yaml:"password"`
-		DB         int      `yaml:"db"` // cluster 模式仅支持 0
+		Mode        string   `yaml:"mode"`        // standalone | cluster | sentinel
+		Addrs       []string `yaml:"addrs"`       // standalone 1 个；cluster/sentinel 填全部节点
+		MasterName  string   `yaml:"master_name"` // 仅 sentinel 必填
+		Password    string   `yaml:"password"`    // 兼容旧配置，新增部署应使用 password_env
+		PasswordEnv string   `yaml:"password_env"`
+		DB          int      `yaml:"db"` // cluster 模式仅支持 0
 	}
 	JWT struct {
 		SecretEnv string `yaml:"secret_env"` // HS256 签名密钥
@@ -126,7 +130,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("marshal config: %w", err)
 	}
 	c := &Config{}
-	if err := yaml.Unmarshal(b, c); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(b))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	return c, nil

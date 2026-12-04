@@ -1,10 +1,11 @@
-package login
+package http
 
 import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -30,8 +31,32 @@ const (
 
 	// MaxBudget 最宽的路由预算。进程级请求预算必须不小于它，否则路由级预算会被外层提前截断，
 	// 收窄就失去了「让超时落在具体调用上」的意义。启动时据此校验配置。
-	MaxBudget = budgetExternal
+	MaxBudget           = budgetExternal
+	maxRequestBodyBytes = 1 << 20
+	internalErrorReason = "INTERNAL"
+	internalErrorDetail = "internal server error"
 )
+
+type limitedBody struct {
+	body      io.ReadCloser
+	remaining int64
+	exceeded  bool
+}
+
+func (b *limitedBody) Read(p []byte) (int, error) {
+	if b.remaining < int64(len(p)) {
+		p = p[:b.remaining+1]
+	}
+	n, err := b.body.Read(p)
+	if int64(n) > b.remaining {
+		b.exceeded = true
+		return int(b.remaining), errors.New("request body too large")
+	}
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func (b *limitedBody) Close() error { return b.body.Close() }
 
 // NewHandler 构建。
 func NewHandler(svc *Service, users UserRepository, sessions SessionIssuer, verifier HumanVerifier) *Handler {
@@ -49,7 +74,7 @@ func MapError(err error) error {
 	}
 	var e *Error
 	if !errors.As(err, &e) {
-		return err
+		return kerrors.New(http.StatusInternalServerError, internalErrorReason, internalErrorDetail).WithCause(err)
 	}
 	ke := kerrors.New(e.HTTP, e.Reason, e.Message)
 	md := map[string]string{}
@@ -64,6 +89,26 @@ func MapError(err error) error {
 		return ke.WithMetadata(md)
 	}
 	return ke
+}
+
+func bindRequest(c khttp.Context, dst any) error {
+	r := c.Request()
+	if r.ContentLength > maxRequestBodyBytes {
+		return ERequestBodyTooLarge()
+	}
+	limited := &limitedBody{body: r.Body, remaining: maxRequestBodyBytes}
+	r.Body = limited
+	defer func() { _ = limited.Close() }()
+	if err := c.Bind(dst); err != nil {
+		if limited.exceeded {
+			return ERequestBodyTooLarge()
+		}
+		return EBadRequest("invalid request body")
+	}
+	if limited.exceeded {
+		return ERequestBodyTooLarge()
+	}
+	return nil
 }
 
 // clientIP 取边缘代理写入的真实客户端 IP：仅信任 X-Real-IP / X-Forwarded-For 首段。
@@ -93,8 +138,11 @@ func (h *Handler) authenticate(ctx context.Context, r *http.Request) (*AuthInfo,
 // SendOtp 发送验证码。发送不是登录动作：限流维度、重发语义、幂等要求均与登录不同。
 func (h *Handler) SendOtp(c khttp.Context) error {
 	var req SendOtpRequestDTO
-	if err := c.Bind(&req); err != nil {
-		return MapError(EBadRequest("invalid request body"))
+	if err := bindRequest(c, &req); err != nil {
+		return MapError(err)
+	}
+	if err := req.validate(); err != nil {
+		return MapError(err)
 	}
 	ctx, cancel := context.WithTimeout(c, budgetExternal)
 	defer cancel()
@@ -109,8 +157,11 @@ func (h *Handler) SendOtp(c khttp.Context) error {
 // Login 统一登录入口：按 type 分流到策略实现。
 func (h *Handler) Login(c khttp.Context) error {
 	var req LoginRequestDTO
-	if err := c.Bind(&req); err != nil {
-		return MapError(EBadRequest("invalid request body"))
+	if err := bindRequest(c, &req); err != nil {
+		return MapError(err)
+	}
+	if err := req.validate(); err != nil {
+		return MapError(err)
 	}
 	in := &LoginInput{
 		Type:     loginTypeName(req.Type),
@@ -156,8 +207,11 @@ func (h *Handler) Login(c khttp.Context) error {
 // IssueCaptcha 预取人机验证挑战：otp:send 触发风控时也需前置校验。
 func (h *Handler) IssueCaptcha(c khttp.Context) error {
 	var req IssueCaptchaRequestDTO
-	if err := c.Bind(&req); err != nil {
-		return MapError(EBadRequest("invalid request body"))
+	if err := bindRequest(c, &req); err != nil {
+		return MapError(err)
+	}
+	if err := req.validate(); err != nil {
+		return MapError(err)
 	}
 	ctx, cancel := context.WithTimeout(c, budgetLocal)
 	defer cancel()
@@ -180,8 +234,11 @@ func (h *Handler) IssueCaptcha(c khttp.Context) error {
 // RefreshToken 刷新 AT：RT 轮换 + 重放检测（与 RT 会话模型绑定）。
 func (h *Handler) RefreshToken(c khttp.Context) error {
 	var req RefreshTokenRequestDTO
-	if err := c.Bind(&req); err != nil {
-		return MapError(EBadRequest("invalid request body"))
+	if err := bindRequest(c, &req); err != nil {
+		return MapError(err)
+	}
+	if err := req.validate(); err != nil {
+		return MapError(err)
 	}
 	ctx, cancel := context.WithTimeout(c, budgetLocal)
 	defer cancel()
@@ -203,7 +260,7 @@ func (h *Handler) Logout(c khttp.Context) error {
 	defer cancel()
 	info, err := h.authenticate(ctx, c.Request())
 	if err != nil {
-		return err
+		return MapError(err)
 	}
 	if rerr := h.sessions.Revoke(ctx, *info); rerr != nil {
 		return MapError(rerr)
@@ -217,7 +274,7 @@ func (h *Handler) GetMe(c khttp.Context) error {
 	defer cancel()
 	info, err := h.authenticate(ctx, c.Request())
 	if err != nil {
-		return err
+		return MapError(err)
 	}
 	u, err := h.users.GetByID(ctx, info.UserID)
 	if err != nil {
@@ -230,7 +287,11 @@ func (h *Handler) GetMe(c khttp.Context) error {
 func (h *Handler) ThirdPartyAuthorize(c khttp.Context) error {
 	ctx, cancel := context.WithTimeout(c, budgetLocal)
 	defer cancel()
-	u, err := h.svc.ThirdPartyAuthorize(ctx, c.Query().Get("provider"), c.Query().Get("platform"))
+	provider, platform := c.Query().Get("provider"), c.Query().Get("platform")
+	if strings.TrimSpace(provider) == "" || !validPlatform(platform) {
+		return MapError(EBadRequest("provider and platform are required"))
+	}
+	u, err := h.svc.ThirdPartyAuthorize(ctx, provider, platform)
 	if err != nil {
 		return MapError(err)
 	}
@@ -241,7 +302,11 @@ func (h *Handler) ThirdPartyAuthorize(c khttp.Context) error {
 func (h *Handler) ThirdPartyCallback(c khttp.Context) error {
 	ctx, cancel := context.WithTimeout(c, budgetLocal)
 	defer cancel()
-	code, err := h.svc.ThirdPartyCallback(ctx, c.Query().Get("state"), c.Query().Get("code"))
+	state, code := c.Query().Get("state"), c.Query().Get("code")
+	if strings.TrimSpace(state) == "" || strings.TrimSpace(code) == "" {
+		return MapError(EOauthStateInvalid())
+	}
+	code, err := h.svc.ThirdPartyCallback(ctx, state, code)
 	if err != nil {
 		return MapError(err)
 	}

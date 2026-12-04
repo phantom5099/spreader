@@ -8,11 +8,13 @@ redis:
   mode: standalone            # standalone | cluster | sentinel（OTP/会话/挑战状态须多副本共享）
   addrs: [127.0.0.1:16379]    # 本地 compose 端口；集群环境由部署配置注入全部节点
   # master_name: mymaster     # 仅 sentinel 模式必填
-  password: ""
+  password_env: SERVER_REDIS_PASSWORD
   db: 0                       # cluster 模式仅支持 0
 
 login:
   disabled_types: []                  # 停用的登录方式（IAM.UNSUPPORTED_LOGIN_TYPE 的"被配置停用"分支）
+  state_ttl_seconds: 600
+  code_ttl_seconds: 120
 
 jwt:
   secret_env: SERVER_JWT_SECRET     # HS256 签名密钥（≥32B 随机）
